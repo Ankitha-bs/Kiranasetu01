@@ -2375,6 +2375,7 @@ export interface PlaceOrderParams {
   customerAddress: string;
   fulfilmentMode: FulfilmentMode;
   paymentMethod: PaymentMethod;
+  checkoutAttemptId?: string;
   items: KiranaOrderItem[];
   subtotal: number;
   discount: number;
@@ -2382,10 +2383,24 @@ export interface PlaceOrderParams {
   grandTotal: number;
 }
 
+function buildOrderDocRef(uid: string, checkoutAttemptId?: string) {
+  const cleanAttempt = (checkoutAttemptId ?? '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 36);
+  if (cleanAttempt.length >= 6) {
+    const cleanUidPrefix =
+      uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) || 'cust';
+    return doc(db, 'orders', `ord_${cleanUidPrefix}_${cleanAttempt}`);
+  }
+  return doc(collection(db, 'orders'));
+}
+
 /**
  * Places a real tracked single-shop order inside an atomic Firestore transaction.
  * - Verifies available canonical base-unit stock for every ordered item (blocks overselling).
- * - Decrements exact base-unit stock atomically on `shops/{storeId}/inventory/{productId}` if initialized.
+ * - Uses deterministic `checkoutAttemptId` doc ID + transaction read guard to prevent duplicate orders.
+ * - Decrements exact base-unit stock atomically on `shops/{storeId}/inventory/{productId}`.
  */
 export async function placeTrackedOrder(
   params: PlaceOrderParams
@@ -2395,13 +2410,60 @@ export async function placeTrackedOrder(
     throw new Error('Please sign in with your email and password to place and track your order.');
   }
 
-  const orderRef = doc(collection(db, 'orders'));
-  const orderNumber = `KS-${Math.floor(1000 + Math.random() * 9000)}`;
+  const cleanName = params.customerName.trim().slice(0, 100);
+  const cleanPhone = params.customerPhone.trim().slice(0, 24);
+  const cleanAddress = params.customerAddress.trim().slice(0, 240);
+
+  if (cleanName.length < 2) {
+    throw new Error('Please enter your full name (at least 2 characters).');
+  }
+  if (cleanPhone.length < 6) {
+    throw new Error('Please enter a valid 10-digit mobile number.');
+  }
+  if (cleanAddress.length < 5) {
+    throw new Error('Please confirm a complete delivery address before placing your order.');
+  }
+  if (!params.items.length || params.items.length > 100) {
+    throw new Error('Your basket must contain between 1 and 100 items to place an order.');
+  }
+
+  await user.getIdToken();
+
+  const orderRef = buildOrderDocRef(user.uid, params.checkoutAttemptId);
+  let resolvedOrderNumber = `KS-${Math.floor(1000 + Math.random() * 9000)}`;
   // Line-item count (keeps totalItems <= 500 even when base quantities are in grams/ml)
-  const totalItems = Math.max(1, params.items.length);
+  const totalItems = Math.max(1, Math.min(500, Math.round(params.items.length)));
+  const safeSubtotal = Math.max(0.01, Math.round(params.subtotal * 100) / 100);
+  const safeDiscount = Math.min(
+    safeSubtotal,
+    Math.max(0, Math.round(params.discount * 100) / 100)
+  );
+  const safeDeliveryFee = Math.min(
+    500,
+    Math.max(0, Math.round(params.deliveryFee * 100) / 100)
+  );
+  const safeGrandTotal = Math.max(
+    0,
+    Math.round((safeSubtotal - safeDiscount + safeDeliveryFee) * 100) / 100
+  );
 
   try {
     await runTransaction(db, async (tx) => {
+      // 0. Idempotency check: if this checkoutAttemptId was already committed, return existing order without duplicating
+      const existingOrderSnap = await tx.get(orderRef);
+      if (existingOrderSnap.exists()) {
+        const existingData = existingOrderSnap.data();
+        if (existingData?.customerUid === user.uid) {
+          resolvedOrderNumber = String(
+            existingData.orderNumber || resolvedOrderNumber
+          );
+          return;
+        }
+        throw new Error(
+          'This checkout session has already been processed. Please refresh your basket and try again.'
+        );
+      }
+
       // 1. Read all inventory documents first (Firestore requires all reads before writes)
       const invReads = await Promise.all(
         params.items.map(async (item) => {
@@ -2423,10 +2485,13 @@ export async function placeTrackedOrder(
           rawData &&
             !rawData.deleted &&
             !rawData.isCustom &&
-            Number(rawData.price ?? 0) <= 0 &&
-            !rawData.lastOrderId &&
-            Number(rawData.stockBaseQty ?? rawData.stockQty ?? 0) === 0
+            Number(rawData.price ?? 0) === 0 &&
+            (!('lastOrderId' in rawData) || !rawData.lastOrderId) &&
+            Number(rawData.stockQty ?? 0) === 0 &&
+            Number(rawData.stockBaseQty ?? 0) === 0
         );
+
+        const orderedBaseQty = Math.max(1, Math.round(item.quantity));
 
         if (!snap.exists() || isLegacyStub) {
           const baseProd = PRODUCTS.find((p) => p.id === item.productId);
@@ -2435,7 +2500,7 @@ export async function placeTrackedOrder(
             : {
                 sellingUnit: 'pcs' as SellingUnit,
                 baseUnit: item.baseUnit ?? 'pcs',
-                priceUnitBaseQty: Math.max(1, Number(item.priceUnitBaseQty ?? 1)),
+                priceUnitBaseQty: Math.max(1, Math.round(Number(item.priceUnitBaseQty ?? 1))),
                 minOrderBaseQty: 1,
                 stepBaseQty: 1,
               };
@@ -2445,17 +2510,23 @@ export async function placeTrackedOrder(
               : 0
             : 0;
 
-          if (defaultStockBase < item.quantity) {
+          if (defaultStockBase < orderedBaseQty) {
             const availLabel = formatBaseQty(defaultStockBase, unitCfg);
             throw new Error(
               `Only ${availLabel} of ${item.nameEn} currently in stock at ${getStoreDisplayName(params.storeId)}.`
             );
           }
 
-          const nextBase = Math.max(0, defaultStockBase - item.quantity);
-          const minAlertBase = baseProd
-            ? Math.round(baseProd.defaultMinAlert * unitCfg.priceUnitBaseQty)
-            : Math.max(1, unitCfg.priceUnitBaseQty * 5);
+          const nextBase = Math.max(0, Math.round(defaultStockBase - orderedBaseQty));
+          const minAlertBase = Math.min(
+            10000000,
+            Math.max(
+              0,
+              baseProd
+                ? Math.round(baseProd.defaultMinAlert * unitCfg.priceUnitBaseQty)
+                : Math.round(Math.max(1, unitCfg.priceUnitBaseQty * 5))
+            )
+          );
 
           deductionWrites.push({
             kind: 'set',
@@ -2465,15 +2536,15 @@ export async function placeTrackedOrder(
               storeId: params.storeId,
               stockQty: nextBase,
               stockBaseQty: nextBase,
-              price: Math.max(1, baseProd?.price ?? item.unitPrice),
+              price: Math.max(1, Math.round((baseProd?.price ?? item.unitPrice) * 100) / 100),
               available: nextBase > 0,
               minStockAlert: minAlertBase,
               minAlertBaseQty: minAlertBase,
               sellingUnit: unitCfg.sellingUnit,
               baseUnit: unitCfg.baseUnit,
-              priceUnitBaseQty: unitCfg.priceUnitBaseQty,
-              minOrderBaseQty: unitCfg.minOrderBaseQty,
-              stepBaseQty: unitCfg.stepBaseQty,
+              priceUnitBaseQty: Math.min(100000, Math.max(1, Math.round(unitCfg.priceUnitBaseQty))),
+              minOrderBaseQty: Math.min(100000, Math.max(1, Math.round(unitCfg.minOrderBaseQty))),
+              stepBaseQty: Math.min(100000, Math.max(1, Math.round(unitCfg.stepBaseQty))),
               lastOrderId: orderRef.id,
               updatedAt: serverTimestamp(),
             },
@@ -2489,11 +2560,11 @@ export async function placeTrackedOrder(
         }
 
         const hasBaseStock = typeof data.stockBaseQty === 'number';
-        const priceBasis = Math.max(1, Number(item.priceUnitBaseQty ?? 1));
+        const priceBasis = Math.max(1, Math.round(Number(item.priceUnitBaseQty ?? 1)));
 
         if (hasBaseStock) {
-          const currentBase = Number(data.stockBaseQty ?? 0);
-          if (currentBase < item.quantity) {
+          const currentBase = Math.round(Number(data.stockBaseQty ?? 0));
+          if (currentBase < orderedBaseQty) {
             const availLabel = formatBaseQty(currentBase, {
               baseUnit: item.baseUnit ?? 'pcs',
               sellingUnit: (data.sellingUnit as SellingUnit) ?? 'pcs',
@@ -2506,7 +2577,7 @@ export async function placeTrackedOrder(
               `Only ${availLabel} of ${item.nameEn} currently in stock at ${getStoreDisplayName(params.storeId)}.`
             );
           }
-          const nextBase = Math.max(0, currentBase - item.quantity);
+          const nextBase = Math.max(0, Math.round(currentBase - orderedBaseQty));
           deductionWrites.push({
             kind: 'update',
             ref,
@@ -2520,14 +2591,14 @@ export async function placeTrackedOrder(
           });
         } else {
           // Legacy doc fallback: stockQty stored in packs of priceUnitBaseQty
-          const currentLegacyPacks = Number(data.stockQty ?? 0);
-          const requiredPacks = Math.max(1, Math.ceil(item.quantity / priceBasis));
+          const currentLegacyPacks = Math.round(Number(data.stockQty ?? 0));
+          const requiredPacks = Math.max(1, Math.ceil(orderedBaseQty / priceBasis));
           if (currentLegacyPacks < requiredPacks) {
             throw new Error(
               `Only ${Math.max(0, currentLegacyPacks)} unit(s) of ${item.nameEn} currently in stock at ${getStoreDisplayName(params.storeId)}.`
             );
           }
-          const nextPacks = Math.max(0, currentLegacyPacks - requiredPacks);
+          const nextPacks = Math.max(0, Math.round(currentLegacyPacks - requiredPacks));
           deductionWrites.push({
             kind: 'update',
             ref,
@@ -2544,12 +2615,12 @@ export async function placeTrackedOrder(
       // 2. Create the COD order document (Confirmed immediately with Payment Status: Pending)
       const paymentStatus: PaymentStatus = 'Pending';
       const orderPayload: Record<string, unknown> = {
-        orderNumber,
+        orderNumber: resolvedOrderNumber,
         storeId: params.storeId,
         customerUid: user.uid,
-        customerName: params.customerName.trim().slice(0, 100),
-        customerPhone: params.customerPhone.trim().slice(0, 24),
-        customerAddress: params.customerAddress.trim().slice(0, 240),
+        customerName: cleanName,
+        customerPhone: cleanPhone,
+        customerAddress: cleanAddress,
         fulfilmentMode: params.fulfilmentMode,
         paymentMethod: 'COD' as PaymentMethod,
         paymentStatus,
@@ -2557,10 +2628,10 @@ export async function placeTrackedOrder(
         stockDeducted: true,
         items: params.items,
         totalItems,
-        subtotal: params.subtotal,
-        discount: params.discount,
-        deliveryFee: params.deliveryFee,
-        grandTotal: params.grandTotal,
+        subtotal: safeSubtotal,
+        discount: safeDiscount,
+        deliveryFee: safeDeliveryFee,
+        grandTotal: safeGrandTotal,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       };
@@ -2573,6 +2644,9 @@ export async function placeTrackedOrder(
       }
       if (typeof params.customerWhatsappConsent === 'boolean') {
         orderPayload.customerWhatsappConsent = params.customerWhatsappConsent;
+      }
+      if (params.checkoutAttemptId && params.checkoutAttemptId.trim()) {
+        orderPayload.checkoutAttemptId = params.checkoutAttemptId.trim().slice(0, 80);
       }
 
       tx.set(orderRef, orderPayload);
@@ -2587,11 +2661,12 @@ export async function placeTrackedOrder(
       }
     });
 
-    return { orderId: orderRef.id, orderNumber };
+    return { orderId: orderRef.id, orderNumber: resolvedOrderNumber };
   } catch (err) {
     if (
       err instanceof Error &&
-      err.message.includes('currently in stock at')
+      (err.message.includes('currently in stock at') ||
+        err.message.includes('already been processed'))
     ) {
       throw err;
     }
@@ -2611,6 +2686,7 @@ export interface PlaceUpiQrOrderParams extends Omit<PlaceOrderParams, 'paymentMe
 /**
  * Places a UPI QR Code order with customer-submitted UTR and optional screenshot proof.
  * - Atomically claims `/usedUtrs/{normalizedUtr}` so the same UTR can NEVER be submitted twice.
+ * - Uses deterministic `checkoutAttemptId` doc ID + transaction read guard to prevent duplicate orders.
  * - Validates live shop inventory for all items before accepting the submission.
  * - Always saves with `paymentStatus: 'Awaiting Verification'`, `status: 'Awaiting Payment Verification'`,
  *   and `stockDeducted: false` (NEVER auto-approves; shop admin verifies manually).
@@ -2621,6 +2697,23 @@ export async function placeUpiQrOrderWithUtr(
   const user = auth.currentUser;
   if (!user) {
     throw new Error('Please sign in with your account to submit UPI payment details.');
+  }
+
+  const cleanName = params.customerName.trim().slice(0, 100);
+  const cleanPhone = params.customerPhone.trim().slice(0, 24);
+  const cleanAddress = params.customerAddress.trim().slice(0, 240);
+
+  if (cleanName.length < 2) {
+    throw new Error('Please enter your full name (at least 2 characters).');
+  }
+  if (cleanPhone.length < 6) {
+    throw new Error('Please enter a valid 10-digit mobile number.');
+  }
+  if (cleanAddress.length < 5) {
+    throw new Error('Please confirm a complete delivery address before placing your order.');
+  }
+  if (!params.items.length || params.items.length > 100) {
+    throw new Error('Your basket must contain between 1 and 100 items to place an order.');
   }
 
   const normalizedUtr = params.utrNumber
@@ -2634,13 +2727,79 @@ export async function placeUpiQrOrderWithUtr(
     );
   }
 
-  const orderRef = doc(collection(db, 'orders'));
+  await user.getIdToken();
+
+  const orderRef = buildOrderDocRef(user.uid, params.checkoutAttemptId);
   const utrRef = doc(db, 'usedUtrs', normalizedUtr);
-  const orderNumber = params.orderNumber.trim().slice(0, 32) || `KS-${Math.floor(100000 + Math.random() * 900000)}`;
-  const totalItems = Math.max(1, params.items.length);
+  let resolvedOrderNumber =
+    params.orderNumber.trim().slice(0, 32) ||
+    `KS-${Math.floor(100000 + Math.random() * 900000)}`;
+  const totalItems = Math.max(1, Math.min(500, Math.round(params.items.length)));
+  const safeSubtotal = Math.max(0.01, Math.round(params.subtotal * 100) / 100);
+  const safeDiscount = Math.min(
+    safeSubtotal,
+    Math.max(0, Math.round(params.discount * 100) / 100)
+  );
+  const safeDeliveryFee = Math.min(
+    500,
+    Math.max(0, Math.round(params.deliveryFee * 100) / 100)
+  );
+  const safeGrandTotal = Math.max(
+    0,
+    Math.round((safeSubtotal - safeDiscount + safeDeliveryFee) * 100) / 100
+  );
+
+  // Pre-check UTR lock outside transaction so cross-user UTR collisions give a clear message instead of permission-denied on orders/{orderId}
+  try {
+    const preUtrSnap = await getDoc(utrRef);
+    if (preUtrSnap.exists()) {
+      const preUtrData = preUtrSnap.data();
+      if (preUtrData?.orderId === orderRef.id && preUtrData?.customerUid === user.uid) {
+        return {
+          orderId: orderRef.id,
+          orderNumber: resolvedOrderNumber,
+          utrNumber: normalizedUtr,
+        };
+      }
+      throw new Error(
+        'This UPI Transaction Reference Number (UTR) has already been submitted for another order. Please double-check your UTR.'
+      );
+    }
+  } catch (preErr) {
+    const code =
+      typeof preErr === 'object' && preErr !== null && 'code' in preErr
+        ? String((preErr as { code?: unknown }).code ?? '').toLowerCase()
+        : '';
+    if (
+      preErr instanceof Error &&
+      preErr.message.includes('already been submitted')
+    ) {
+      throw preErr;
+    }
+    if (code === 'permission-denied') {
+      throw new Error(
+        'This UPI Transaction Reference Number (UTR) has already been submitted for another order. Please double-check your UTR.'
+      );
+    }
+  }
 
   try {
     await runTransaction(db, async (tx) => {
+      // 0. Idempotency check: if this checkoutAttemptId already committed an order, return it cleanly
+      const existingOrderSnap = await tx.get(orderRef);
+      if (existingOrderSnap.exists()) {
+        const existingData = existingOrderSnap.data();
+        if (existingData?.customerUid === user.uid) {
+          resolvedOrderNumber = String(
+            existingData.orderNumber || resolvedOrderNumber
+          );
+          return;
+        }
+        throw new Error(
+          'This checkout session has already been processed. Please refresh your basket and try again.'
+        );
+      }
+
       // 1. Check UTR uniqueness lock FIRST
       const utrSnap = await tx.get(utrRef);
       if (utrSnap.exists()) {
@@ -2664,10 +2823,13 @@ export async function placeUpiQrOrderWithUtr(
           rawData &&
             !rawData.deleted &&
             !rawData.isCustom &&
-            Number(rawData.price ?? 0) <= 0 &&
-            !rawData.lastOrderId &&
-            Number(rawData.stockBaseQty ?? rawData.stockQty ?? 0) === 0
+            Number(rawData.price ?? 0) === 0 &&
+            (!('lastOrderId' in rawData) || !rawData.lastOrderId) &&
+            Number(rawData.stockQty ?? 0) === 0 &&
+            Number(rawData.stockBaseQty ?? 0) === 0
         );
+
+        const orderedBaseQty = Math.max(1, Math.round(item.quantity));
 
         if (!snap.exists() || isLegacyStub) {
           const baseProd = PRODUCTS.find((p) => p.id === item.productId);
@@ -2676,7 +2838,7 @@ export async function placeUpiQrOrderWithUtr(
             : {
                 sellingUnit: 'pcs' as SellingUnit,
                 baseUnit: item.baseUnit ?? 'pcs',
-                priceUnitBaseQty: Math.max(1, Number(item.priceUnitBaseQty ?? 1)),
+                priceUnitBaseQty: Math.max(1, Math.round(Number(item.priceUnitBaseQty ?? 1))),
                 minOrderBaseQty: 1,
                 stepBaseQty: 1,
               };
@@ -2685,7 +2847,7 @@ export async function placeUpiQrOrderWithUtr(
               ? Math.round(baseProd.defaultStockQty * unitCfg.priceUnitBaseQty)
               : 0
             : 0;
-          if (defaultStockBase < item.quantity) {
+          if (defaultStockBase < orderedBaseQty) {
             const availLabel = formatBaseQty(defaultStockBase, unitCfg);
             throw new Error(
               `Only ${availLabel} of ${item.nameEn} currently in stock at ${getStoreDisplayName(params.storeId)}.`
@@ -2701,8 +2863,8 @@ export async function placeUpiQrOrderWithUtr(
           );
         }
         if (typeof data.stockBaseQty === 'number') {
-          const currentBase = Number(data.stockBaseQty ?? 0);
-          if (currentBase < item.quantity) {
+          const currentBase = Math.round(Number(data.stockBaseQty ?? 0));
+          if (currentBase < orderedBaseQty) {
             const availLabel = formatBaseQty(currentBase, {
               baseUnit: item.baseUnit ?? 'pcs',
               sellingUnit: (data.sellingUnit as SellingUnit) ?? 'pcs',
@@ -2716,9 +2878,9 @@ export async function placeUpiQrOrderWithUtr(
             );
           }
         } else {
-          const priceBasis = Math.max(1, Number(item.priceUnitBaseQty ?? 1));
-          const currentLegacyPacks = Number(data.stockQty ?? 0);
-          const requiredPacks = Math.max(1, Math.ceil(item.quantity / priceBasis));
+          const priceBasis = Math.max(1, Math.round(Number(item.priceUnitBaseQty ?? 1)));
+          const currentLegacyPacks = Math.round(Number(data.stockQty ?? 0));
+          const requiredPacks = Math.max(1, Math.ceil(orderedBaseQty / priceBasis));
           if (currentLegacyPacks < requiredPacks) {
             throw new Error(
               `Only ${Math.max(0, currentLegacyPacks)} unit(s) of ${item.nameEn} currently in stock at ${getStoreDisplayName(params.storeId)}.`
@@ -2729,12 +2891,12 @@ export async function placeUpiQrOrderWithUtr(
 
       // 3. Create order strictly in Awaiting Verification state (never auto-approved)
       const orderPayload: Record<string, unknown> = {
-        orderNumber,
+        orderNumber: resolvedOrderNumber,
         storeId: params.storeId,
         customerUid: user.uid,
-        customerName: params.customerName.trim().slice(0, 100),
-        customerPhone: params.customerPhone.trim().slice(0, 24),
-        customerAddress: params.customerAddress.trim().slice(0, 240),
+        customerName: cleanName,
+        customerPhone: cleanPhone,
+        customerAddress: cleanAddress,
         fulfilmentMode: params.fulfilmentMode,
         paymentMethod: 'UPI' as PaymentMethod,
         paymentChannel: params.paymentChannel,
@@ -2746,10 +2908,10 @@ export async function placeUpiQrOrderWithUtr(
         stockDeducted: false,
         items: params.items,
         totalItems,
-        subtotal: params.subtotal,
-        discount: params.discount,
-        deliveryFee: params.deliveryFee,
-        grandTotal: params.grandTotal,
+        subtotal: safeSubtotal,
+        discount: safeDiscount,
+        deliveryFee: safeDeliveryFee,
+        grandTotal: safeGrandTotal,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       };
@@ -2788,12 +2950,17 @@ export async function placeUpiQrOrderWithUtr(
       });
     });
 
-    return { orderId: orderRef.id, orderNumber, utrNumber: normalizedUtr };
+    return {
+      orderId: orderRef.id,
+      orderNumber: resolvedOrderNumber,
+      utrNumber: normalizedUtr,
+    };
   } catch (err) {
     if (
       err instanceof Error &&
       (err.message.includes('currently in stock at') ||
-        err.message.includes('already been submitted'))
+        err.message.includes('already been submitted') ||
+        err.message.includes('already been processed'))
     ) {
       throw err;
     }

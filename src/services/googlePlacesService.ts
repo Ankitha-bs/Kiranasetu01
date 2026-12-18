@@ -21,29 +21,97 @@ const GROCERY_PRIMARY_TYPES: string[] = [
   'convenience_store',
 ];
 
+const EXTRA_GROCERY_TYPES = new Set<string>([
+  'grocery_store',
+  'supermarket',
+  'convenience_store',
+  'asian_grocery_store',
+  'food_store',
+  'discount_supermarket',
+  'hypermarket',
+]);
+
 const COMMERCIAL_PRIMARY_TYPES: string[] = [
   'grocery_store',
   'supermarket',
   'convenience_store',
-  'department_store',
-  'shopping_mall',
   'market',
-  'wholesaler',
-  'discount_store',
-  'bakery',
-  'pharmacy',
-  'store',
 ];
 
-const CORE_GROCERY_SET = new Set<string>(GROCERY_PRIMARY_TYPES);
+const CORE_GROCERY_SET = new Set<string>(EXTRA_GROCERY_TYPES);
 const COMMERCIAL_TYPE_SET = new Set<string>(COMMERCIAL_PRIMARY_TYPES);
+
+const EXCLUDED_NON_GROCERY_TYPES = new Set<string>([
+  'restaurant',
+  'cafe',
+  'coffee_shop',
+  'tea_house',
+  'fast_food_restaurant',
+  'meal_takeaway',
+  'meal_delivery',
+  'bakery',
+  'ice_cream_shop',
+  'sandwich_shop',
+  'pizza_restaurant',
+  'indian_restaurant',
+  'vegetarian_restaurant',
+  'south_indian_restaurant',
+  'north_indian_restaurant',
+  'chinese_restaurant',
+  'seafood_restaurant',
+  'bar',
+  'pub',
+  'liquor_store',
+  'pharmacy',
+  'drugstore',
+  'hospital',
+  'doctor',
+  'dentist',
+  'hardware_store',
+  'home_goods_store',
+  'furniture_store',
+  'electronics_store',
+  'cell_phone_store',
+  'clothing_store',
+  'shoe_store',
+  'jewelry_store',
+  'book_store',
+  'beauty_salon',
+  'hair_care',
+  'shopping_mall',
+  'auto_parts_store',
+  'car_repair',
+  'pet_store',
+  'florist',
+  'gift_shop',
+  'stationery_store',
+  'lodging',
+  'hotel',
+  'bank',
+  'atm',
+  'gas_station',
+  'school',
+  'university',
+  'hindu_temple',
+  'mosque',
+  'church',
+]);
+
+const GEOGRAPHIC_PRIMARY_TYPE_RE =
+  /^(street_address|route|locality|sublocality|sublocality_level_\d+|neighborhood|postal_code|administrative_area_level_\d+|country|colloquial_area|intersection|plus_code)$/;
+
+const NON_GROCERY_NAME_RE =
+  /\b(chats?|chaat|canteen|caf[eé]|restaurant|hotel|tiffin|darshini|sweets?|bakery|bakers|cake|ice\s*cream|juice|tea\s*stall|chai|biryani|fast\s*food|dhaba|mess|bar|wine|liquor|pharmacy|medicals?|chemist|clinic|hospital|hardware|paints?|timber|plywood|electricals?|electronics|mobile|mobiles|jewell?ery|jewellers?|textiles?|garments?|saree|tailor|salon|parlour|parlor|furniture|footwear|shoes?|auto\s*parts|tyres?|motors|garage)\b/i;
+
+const TRADERS_NAME_RE = /\btraders\b/i;
+const EXPLICIT_GROCERY_NAME_RE =
+  /\b(kirana|grocery|groceries|provisions?|super\s*market|supermarket|hypermarket|mini\s*mart|mart|ration|departmental)\b/i;
 
 const KIRANA_GOOGLE_TYPES = new Set<GoogleShopCategory>([
   'grocery_store',
   'convenience_store',
 ]);
 
-const DEFAULT_BIAS_CENTER = { lat: 13.9325, lng: 75.5648 };
 const CACHE_TTL_MS = 20 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 60;
 const MAX_RETURNED_SHOPS = 20;
@@ -230,28 +298,148 @@ function sanitizeGoogleMapsUri(uri: string | null | undefined): string | null {
   return null;
 }
 
+export function isGeographicPlaceType(
+  primaryType: string | null | undefined,
+  types?: string[] | null
+): boolean {
+  const p = (primaryType ?? '').trim().toLowerCase();
+  if (p && GEOGRAPHIC_PRIMARY_TYPE_RE.test(p)) return true;
+  if (!p && Array.isArray(types) && types.length > 0) {
+    return types.every((t) => {
+      const lower = String(t).toLowerCase();
+      return lower === 'political' || lower === 'geocode' || GEOGRAPHIC_PRIMARY_TYPE_RE.test(lower);
+    });
+  }
+  return false;
+}
+
+export function isNonGroceryBusiness(params: {
+  name?: string | null;
+  primaryType?: string | null;
+  types?: string[] | null;
+}): boolean {
+  const primary = (params.primaryType ?? '').trim().toLowerCase();
+  const types = Array.isArray(params.types)
+    ? params.types.map((t) => String(t).toLowerCase())
+    : [];
+  const name = (params.name ?? '').trim();
+
+  if (primary && EXCLUDED_NON_GROCERY_TYPES.has(primary)) {
+    return true;
+  }
+  if (
+    !CORE_GROCERY_SET.has(primary) &&
+    types.some((t) => EXCLUDED_NON_GROCERY_TYPES.has(t))
+  ) {
+    return true;
+  }
+
+  if (name) {
+    if (NON_GROCERY_NAME_RE.test(name) && !EXPLICIT_GROCERY_NAME_RE.test(name)) {
+      return true;
+    }
+    if (
+      TRADERS_NAME_RE.test(name) &&
+      !EXPLICIT_GROCERY_NAME_RE.test(name) &&
+      primary !== 'grocery_store' &&
+      primary !== 'supermarket'
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function resolveGroceryCategoryFromTypes(
+  primaryType?: string | null,
+  types?: string[] | null
+): GoogleShopCategory | null {
+  const primary = (primaryType ?? '').trim().toLowerCase();
+  if (primary === 'supermarket' || primary === 'hypermarket' || primary === 'discount_supermarket') {
+    return 'supermarket';
+  }
+  if (primary === 'convenience_store') {
+    return 'convenience_store';
+  }
+  if (CORE_GROCERY_SET.has(primary)) {
+    return 'grocery_store';
+  }
+  const typeList = Array.isArray(types) ? types : [];
+  for (const t of typeList) {
+    const lower = String(t).toLowerCase();
+    if (lower === 'supermarket' || lower === 'hypermarket' || lower === 'discount_supermarket') {
+      return 'supermarket';
+    }
+    if (lower === 'convenience_store') return 'convenience_store';
+    if (CORE_GROCERY_SET.has(lower)) return 'grocery_store';
+  }
+  return null;
+}
+
+export function candidateToNearbyGoogleShop(
+  cand: PlaceSearchCandidate,
+  centerLat: number,
+  centerLng: number
+): NearbyGoogleShop | null {
+  if (!cand.placeId) return null;
+  if (isGeographicPlaceType(cand.primaryType, cand.types)) return null;
+  if (
+    isNonGroceryBusiness({
+      name: cand.shortTitle,
+      primaryType: cand.primaryType,
+      types: cand.types,
+    })
+  ) {
+    return null;
+  }
+
+  const category =
+    resolveGroceryCategoryFromTypes(cand.primaryType, cand.types) ??
+    'grocery_store';
+
+  return {
+    id: cand.placeId,
+    name: cand.shortTitle,
+    category,
+    primaryType: cand.primaryType ?? null,
+    primaryTypeDisplayName: cand.primaryTypeDisplayName ?? null,
+    lat: cand.lat,
+    lng: cand.lng,
+    distanceKm: computeDistanceKm(centerLat, centerLng, cand.lat, cand.lng),
+    formattedAddress: cand.displayName || null,
+    rating: cand.rating ?? null,
+    userRatingCount: cand.userRatingCount ?? null,
+    googleMapsURI: cand.googleMapsURI ?? null,
+    source: cand.source === 'google_places' ? 'google_places' : 'osm',
+    osmAddressFields: cand.fields,
+  };
+}
+
 function resolvePlaceCategory(
   place: google.maps.places.Place,
   includeCommercial: boolean
 ): GoogleShopCategory | null {
   const primary = (place.primaryType ?? '').toLowerCase();
-  if (CORE_GROCERY_SET.has(primary)) {
-    return primary as GoogleShopCategory;
-  }
   const types = Array.isArray(place.types) ? place.types : [];
-  for (const t of types) {
-    const lower = String(t).toLowerCase();
-    if (CORE_GROCERY_SET.has(lower)) {
-      return lower as GoogleShopCategory;
-    }
+  const displayName =
+    typeof place.displayName === 'string' ? place.displayName.trim() : '';
+
+  if (isNonGroceryBusiness({ name: displayName, primaryType: primary, types })) {
+    return null;
   }
+
+  const groceryCategory = resolveGroceryCategoryFromTypes(primary, types);
+  if (groceryCategory) {
+    return groceryCategory;
+  }
+
   if (includeCommercial) {
     if (
       COMMERCIAL_TYPE_SET.has(primary) ||
-      types.some((t) => COMMERCIAL_TYPE_SET.has(String(t).toLowerCase())) ||
-      types.some((t) => String(t).toLowerCase() === 'point_of_interest')
+      types.some((t) => COMMERCIAL_TYPE_SET.has(String(t).toLowerCase()))
     ) {
-      return 'commercial_shop';
+      return 'grocery_store';
     }
   }
   return null;
@@ -308,7 +496,7 @@ function parseGooglePlacesToShops(
     if (!category) continue;
 
     const distanceKm = computeDistanceKm(centerLat, centerLng, lat, lng);
-    if (distanceKm > maxRadiusKm + 0.25) continue;
+    if (distanceKm > maxRadiusKm) continue;
 
     const displayName =
       typeof place.displayName === 'string' ? place.displayName.trim() : '';
@@ -436,7 +624,7 @@ export async function searchNearbyGoogleShops({
           ...s,
           distanceKm: computeDistanceKm(lat, lng, s.lat, s.lng),
         }))
-        .filter((s) => s.distanceKm <= safeRadiusKm + 0.25)
+        .filter((s) => s.distanceKm <= safeRadiusKm)
         .sort((a, b) => a.distanceKm - b.distanceKm);
     }
 
@@ -670,18 +858,29 @@ export async function fetchGooglePlaceDetails(
 }
 
 /**
- * Manual place/area search powered by Places API (New) `Place.searchByText`,
+ * Manual place/area/shop search powered by Places API (New) `Place.searchByText`,
  * triggered strictly on explicit user submit (1 request per search, cached in memory).
  */
 export async function searchGooglePlacesText(
   placesLib: google.maps.PlacesLibrary,
   query: string,
-  biasCenter?: { lat: number; lng: number } | null
+  biasCenter?: { lat: number; lng: number } | null,
+  options?: { shopMode?: boolean }
 ): Promise<PlaceSearchCandidate[]> {
   const trimmed = query.trim();
   if (trimmed.length < 2) return [];
 
-  const cacheKey = trimmed.toLowerCase().replace(/\s+/g, ' ');
+  const shopMode = Boolean(options?.shopMode);
+  const hasBias =
+    Boolean(biasCenter) &&
+    Number.isFinite(biasCenter?.lat) &&
+    Number.isFinite(biasCenter?.lng);
+  const biasKey = hasBias
+    ? `${biasCenter!.lat.toFixed(2)},${biasCenter!.lng.toFixed(2)}`
+    : 'nobias';
+  const cacheKey = `${shopMode ? 'shop' : 'all'}:${biasKey}:${trimmed
+    .toLowerCase()
+    .replace(/\s+/g, ' ')}`;
   const cached = textSearchCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return cached.results;
@@ -689,14 +888,7 @@ export async function searchGooglePlacesText(
 
   try {
     const { Place } = placesLib;
-    const center =
-      biasCenter &&
-      Number.isFinite(biasCenter.lat) &&
-      Number.isFinite(biasCenter.lng)
-        ? biasCenter
-        : DEFAULT_BIAS_CENTER;
-
-    const response = await Place.searchByText({
+    const req: google.maps.places.SearchByTextRequest = {
       textQuery: trimmed,
       fields: [
         'id',
@@ -704,14 +896,25 @@ export async function searchGooglePlacesText(
         'formattedAddress',
         'location',
         'addressComponents',
+        'primaryType',
+        'primaryTypeDisplayName',
+        'types',
+        'rating',
+        'userRatingCount',
+        'googleMapsURI',
       ],
-      locationBias: {
-        center,
-        radius: 50000,
-      },
       region: 'IN',
-      maxResultCount: 6,
-    });
+      maxResultCount: 10,
+    };
+
+    if (hasBias && biasCenter) {
+      req.locationBias = {
+        center: biasCenter,
+        radius: 50000,
+      };
+    }
+
+    const response = await Place.searchByText(req);
 
     const rawPlaces = Array.isArray(response?.places) ? response.places : [];
     const seen = new Set<string>();
@@ -726,34 +929,80 @@ export async function searchGooglePlacesText(
 
       const key = `${lat.toFixed(5)},${lng.toFixed(5)}`;
       if (seen.has(key)) continue;
+
+      const primaryType =
+        typeof place.primaryType === 'string' && place.primaryType.trim()
+          ? place.primaryType.trim()
+          : null;
+      const primaryTypeDisplayName =
+        typeof place.primaryTypeDisplayName === 'string' &&
+        place.primaryTypeDisplayName.trim()
+          ? place.primaryTypeDisplayName.trim()
+          : null;
+      const types = Array.isArray(place.types)
+        ? place.types.map((t) => String(t))
+        : [];
+      const shortTitle =
+        typeof place.displayName === 'string' && place.displayName.trim()
+          ? place.displayName.trim()
+          : '';
+
+      if (
+        shopMode &&
+        !isGeographicPlaceType(primaryType, types) &&
+        isNonGroceryBusiness({ name: shortTitle, primaryType, types })
+      ) {
+        continue;
+      }
+
       seen.add(key);
 
       const displayName =
         typeof place.formattedAddress === 'string' && place.formattedAddress.trim()
           ? place.formattedAddress.trim()
-          : typeof place.displayName === 'string'
-            ? place.displayName.trim()
-            : `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+          : shortTitle || `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
 
-      const shortTitle =
-        typeof place.displayName === 'string' && place.displayName.trim()
-          ? place.displayName.trim()
-          : displayName.split(',')[0].trim();
-
+      const resolvedTitle = shortTitle || displayName.split(',')[0].trim();
       const subtitle =
-        displayName.toLowerCase() === shortTitle.toLowerCase()
+        displayName.toLowerCase() === resolvedTitle.toLowerCase()
           ? ''
           : displayName;
 
       candidates.push({
         displayName,
-        shortTitle,
+        shortTitle: resolvedTitle,
         subtitle,
         lat: Number(lat.toFixed(6)),
         lng: Number(lng.toFixed(6)),
         fields: extractAddressFieldsFromGooglePlace(place),
         placeId: typeof place.id === 'string' ? place.id : undefined,
         matchType: 'exact',
+        primaryType,
+        primaryTypeDisplayName,
+        types,
+        rating:
+          typeof place.rating === 'number' && Number.isFinite(place.rating)
+            ? Number(place.rating.toFixed(1))
+            : null,
+        userRatingCount:
+          typeof place.userRatingCount === 'number' &&
+          Number.isFinite(place.userRatingCount)
+            ? place.userRatingCount
+            : null,
+        googleMapsURI: sanitizeGoogleMapsUri(place.googleMapsURI),
+        source: 'google_places',
+      });
+    }
+
+    // In shop mode, prioritize actual grocery/supermarket/convenience stores first
+    if (shopMode && candidates.length > 1) {
+      candidates.sort((a, b) => {
+        const aIsGeo = isGeographicPlaceType(a.primaryType, a.types) ? 1 : 0;
+        const bIsGeo = isGeographicPlaceType(b.primaryType, b.types) ? 1 : 0;
+        if (aIsGeo !== bIsGeo) return aIsGeo - bIsGeo;
+        const aScore = resolveGroceryCategoryFromTypes(a.primaryType, a.types) ? 0 : 1;
+        const bScore = resolveGroceryCategoryFromTypes(b.primaryType, b.types) ? 0 : 1;
+        return aScore - bScore;
       });
     }
 

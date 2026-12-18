@@ -52,10 +52,14 @@ import {
   searchNominatimPlaces,
 } from '../services/locationService';
 import {
+  candidateToNearbyGoogleShop,
   fetchGooglePlaceDetails,
   getGoogleShopCategoryLabel,
+  isGeographicPlaceType,
   isGmpAuthFailed,
   isGmpQuotaExceeded,
+  isNonGroceryBusiness,
+  resolveGroceryCategoryFromTypes,
   searchGooglePlacesText,
   searchNearbyGoogleShops,
 } from '../services/googlePlacesService';
@@ -168,6 +172,8 @@ const DiscoveredPlaceMarker: React.FC<{
   shop: NearbyGoogleShop;
   lang: Language;
   isSelected: boolean;
+  isConfirmedForShop: boolean;
+  hasDuplicateConflict: boolean;
   fetchingDetails: boolean;
   fetchedDetails: FetchedPlaceDetails | null;
   onSelect: (shop: NearbyGoogleShop) => void;
@@ -176,6 +182,8 @@ const DiscoveredPlaceMarker: React.FC<{
   shop,
   lang,
   isSelected,
+  isConfirmedForShop,
+  hasDuplicateConflict,
   fetchingDetails,
   fetchedDetails,
   onSelect,
@@ -187,7 +195,7 @@ const DiscoveredPlaceMarker: React.FC<{
   const softBg = isSupermarket ? '#EEF2FF' : '#F0FDFA';
   const softFg = isSupermarket ? '#3730A3' : '#115E59';
   const shortLabel =
-    shop.name.length > 18 ? `${shop.name.slice(0, 17).trimEnd()}…` : shop.name;
+    shop.name.length > 20 ? `${shop.name.slice(0, 19).trimEnd()}…` : shop.name;
 
   return (
     <>
@@ -195,7 +203,7 @@ const DiscoveredPlaceMarker: React.FC<{
         ref={markerRef}
         position={{ lat: shop.lat, lng: shop.lng }}
         anchorPoint={AdvancedMarkerAnchorPoint.CENTER}
-        title={`${shop.name} — Click to select & autofill details`}
+        title={`${shop.name} — Click to fetch details & confirm shop`}
         onClick={() => onSelect(shop)}
         zIndex={isSelected ? 45 : 15}
       >
@@ -211,9 +219,9 @@ const DiscoveredPlaceMarker: React.FC<{
             boxShadow: '0 3px 10px -3px rgba(15,23,42,0.28)',
           }}
         >
-          <span
-            className="h-1.5 w-1.5 rounded-full shrink-0"
-            style={{ backgroundColor: isSelected ? '#FFFFFF' : accent }}
+          <Store
+            className="h-2.5 w-2.5 shrink-0"
+            style={{ color: isSelected ? '#FFFFFF' : accent }}
           />
           <span className="text-[10px] font-semibold leading-tight">
             {shortLabel}
@@ -222,8 +230,8 @@ const DiscoveredPlaceMarker: React.FC<{
       </AdvancedMarker>
 
       {isSelected && marker && (
-        <InfoWindow anchor={marker} onCloseClick={onClose} maxWidth={255}>
-          <div className="p-0.5 text-[#1F241F] min-w-[200px]">
+        <InfoWindow anchor={marker} onCloseClick={onClose} maxWidth={265}>
+          <div className="p-0.5 text-[#1F241F] min-w-[210px]">
             <div className="flex items-center gap-1.5 mb-1">
               <span
                 className="rounded px-1.5 py-0.5 text-[9.5px] font-semibold"
@@ -236,7 +244,9 @@ const DiscoveredPlaceMarker: React.FC<{
                 {shop.source === 'osm' ? 'OSM Places' : 'Google Places'}
               </span>
             </div>
-            <p className="text-xs font-bold leading-snug">{shop.name}</p>
+            <p className="text-xs font-bold leading-snug">
+              {fetchedDetails?.name || shop.name}
+            </p>
             <p className="mt-0.5 text-[11px] text-[#5F645E]">
               {fetchedDetails?.formattedAddress ||
                 shop.formattedAddress ||
@@ -254,15 +264,29 @@ const DiscoveredPlaceMarker: React.FC<{
                 <span className="truncate">{fetchedDetails.openingHoursText}</span>
               </p>
             )}
-            <div className="mt-1.5 flex items-center gap-1 text-[10px] font-semibold text-[#236B48]">
+            <div
+              className={`mt-1.5 flex items-center gap-1 text-[10px] font-semibold ${
+                hasDuplicateConflict ? 'text-rose-700' : 'text-[#236B48]'
+              }`}
+            >
               {fetchingDetails ? (
                 <>
                   <Loader2 className="h-3 w-3 animate-spin" />
-                  <span>Fetching place details...</span>
+                  <span>Fetching full shop details...</span>
+                </>
+              ) : hasDuplicateConflict ? (
+                <>
+                  <AlertTriangle className="h-3 w-3 shrink-0" />
+                  <span>Within 50 m of an already-registered shop</span>
+                </>
+              ) : isConfirmedForShop ? (
+                <>
+                  <CheckCircle2 className="h-3 w-3 shrink-0" />
+                  <span>Details fetched &amp; shop confirmed</span>
                 </>
               ) : (
                 <>
-                  <CheckCircle2 className="h-3 w-3" />
+                  <CheckCircle2 className="h-3 w-3 shrink-0" />
                   <span>Selected &amp; populated form</span>
                 </>
               )}
@@ -302,10 +326,11 @@ export const RegistrationLocationPicker: React.FC<
     string | null
   >(null);
 
-  // Nearby shop & commercial establishment discovery state (shop mode)
+  // Nearby grocery shop & remote searched shop discovery state (shop mode)
   const [discoveredShops, setDiscoveredShops] = useState<NearbyGoogleShop[]>(
     []
   );
+  const [searchedShops, setSearchedShops] = useState<NearbyGoogleShop[]>([]);
   const [discoveringNearby, setDiscoveringNearby] = useState(false);
   const [discoveryNote, setDiscoveryNote] = useState<string | null>(null);
   const [selectedDiscoveredShopId, setSelectedDiscoveredShopId] = useState<
@@ -359,6 +384,7 @@ export const RegistrationLocationPicker: React.FC<
   const autocomplete = usePlacesAutocomplete({
     biasCenter: pin,
     enabled: true,
+    mode,
   });
 
   // Fallback list of existing shops so map always renders saved coordinates
@@ -376,6 +402,27 @@ export const RegistrationLocationPicker: React.FC<
       isCustomShop: false,
     }));
   }, [existingShops]);
+
+  // Merge explicitly searched grocery shops with nearby discovered grocery shops
+  const visibleMapShops = useMemo<NearbyGoogleShop[]>(() => {
+    const merged: NearbyGoogleShop[] = [];
+    const seenIds = new Set<string>();
+
+    for (const shop of [...searchedShops, ...discoveredShops]) {
+      if (!shop.id || seenIds.has(shop.id)) continue;
+      if (isNonGroceryBusiness({ name: shop.name, primaryType: shop.primaryType })) {
+        continue;
+      }
+      const overlapsExisting = displayShops.some(
+        (reg) => computeDistanceMeters(shop.lat, shop.lng, reg.lat, reg.lng) <= 15
+      );
+      if (overlapsExisting) continue;
+      seenIds.add(shop.id);
+      merged.push(shop);
+    }
+
+    return merged;
+  }, [searchedShops, discoveredShops, displayShops]);
 
   // Duplicate location proximity check for mode="shop" (within 50 meters of an existing registered shop)
   const proximityConflict = useMemo(() => {
@@ -557,7 +604,7 @@ export const RegistrationLocationPicker: React.FC<
               lng: lngNum,
               radiusKm: 2,
               forceRefresh,
-              includeCommercial: true,
+              includeCommercial: false,
               registeredShops: displayShopsRef.current,
             });
           } catch {
@@ -566,7 +613,7 @@ export const RegistrationLocationPicker: React.FC<
               lat: latNum,
               lng: lngNum,
               radiusKm: 2,
-              includeCommercial: true,
+              includeCommercial: false,
               registeredShops: displayShopsRef.current,
               signal: controller.signal,
             });
@@ -576,7 +623,7 @@ export const RegistrationLocationPicker: React.FC<
             lat: latNum,
             lng: lngNum,
             radiusKm: 2,
-            includeCommercial: true,
+            includeCommercial: false,
             registeredShops: displayShopsRef.current,
             signal: controller.signal,
           });
@@ -588,8 +635,8 @@ export const RegistrationLocationPicker: React.FC<
         if (shops.length === 0) {
           setDiscoveryNote(
             lang === 'kn'
-              ? 'ಈ ಪ್ರದೇಶದ ಸುತ್ತ ಅಂಗಡಿಗಳು ಕಂಡುಬಂದಿಲ್ಲ — ನಕ್ಷೆಯಲ್ಲಿ ಕ್ಲಿಕ್ ಮಾಡಿ ಅಥವಾ ಹುಡುಕಿ.'
-              : 'No nearby commercial establishments listed right here — search an area or drop the pin manually.'
+              ? 'ಈ ಪ್ರದೇಶದ ಸುತ್ತ ದಿನಸಿ/ಕಿರಾಣಿ ಅಂಗಡಿಗಳು ಕಂಡುಬಂದಿಲ್ಲ — ಹುಡುಕಿ ಅಥವಾ ನಕ್ಷೆಯಲ್ಲಿ ಪಿನ್ ಇರಿಸಿ.'
+              : 'No nearby grocery or kirana stores listed right here — search your shop name/area above or drop the pin manually.'
           );
         }
       } catch {
@@ -768,7 +815,66 @@ export const RegistrationLocationPicker: React.FC<
     [ignoreShopIdForDuplicateCheck, mode, onConfirmLocation, onShopPlaceSelected]
   );
 
-  // Clicking a nearby discovered shop / commercial establishment marker fetches real place details & autofills form
+  const upsertSearchedShopMarker = useCallback(
+    (
+      details: Pick<
+        FetchedPlaceDetails,
+        | 'id'
+        | 'name'
+        | 'formattedAddress'
+        | 'lat'
+        | 'lng'
+        | 'primaryType'
+        | 'primaryTypeDisplayName'
+        | 'googleMapsURI'
+        | 'source'
+        | 'fields'
+      >,
+      types?: string[]
+    ) => {
+      if (!details.id || !details.name.trim()) return;
+      if (isGeographicPlaceType(details.primaryType, types)) return;
+      if (
+        isNonGroceryBusiness({
+          name: details.name,
+          primaryType: details.primaryType,
+          types,
+        })
+      ) {
+        return;
+      }
+
+      const category =
+        resolveGroceryCategoryFromTypes(details.primaryType, types) ??
+        'grocery_store';
+
+      const markerShop: NearbyGoogleShop = {
+        id: details.id,
+        name: details.name.trim(),
+        category,
+        primaryType: details.primaryType ?? null,
+        primaryTypeDisplayName: details.primaryTypeDisplayName ?? null,
+        lat: Number(details.lat.toFixed(6)),
+        lng: Number(details.lng.toFixed(6)),
+        distanceKm: 0,
+        formattedAddress: details.formattedAddress || null,
+        rating: null,
+        userRatingCount: null,
+        googleMapsURI: details.googleMapsURI ?? null,
+        source: details.source === 'osm' ? 'osm' : 'google_places',
+        osmAddressFields: details.fields,
+      };
+
+      setSearchedShops((prev) => [
+        markerShop,
+        ...prev.filter((s) => s.id !== markerShop.id),
+      ]);
+      setSelectedDiscoveredShopId(markerShop.id);
+    },
+    []
+  );
+
+  // Clicking a nearby or searched grocery shop marker fetches full place details, fills form & confirms coordinates
   const handleSelectDiscoveredShop = useCallback(
     async (shop: NearbyGoogleShop) => {
       if (placeDetailsAbortRef.current) placeDetailsAbortRef.current.abort();
@@ -777,11 +883,15 @@ export const RegistrationLocationPicker: React.FC<
 
       setSelectedExistingShopId(null);
       setSelectedDiscoveredShopId(shop.id);
+      setSearchedShops((prev) =>
+        prev.some((s) => s.id === shop.id) ? prev : [shop, ...prev]
+      );
       setPin({ lat: shop.lat, lng: shop.lng });
       setCameraTrigger((n) => n + 1);
       setHasInteractedWithPin(true);
       setFetchingPlaceDetails(true);
       setGpsStatusMsg(null);
+      setShowDropdown(false);
 
       try {
         let details: FetchedPlaceDetails | null = null;
@@ -876,7 +986,7 @@ export const RegistrationLocationPicker: React.FC<
     setManualSearchError(null);
     autocomplete.setInputValue(resolved.formattedAddress);
 
-    // If this was a Google Place in shop mode, also fetch full details if placeId exists
+    // If this was a Google Place in shop mode, fetch full details & pin the shop marker on the map
     if (
       mode === 'shop' &&
       resolved.placeId &&
@@ -891,20 +1001,60 @@ export const RegistrationLocationPicker: React.FC<
           resolved.placeId
         );
         if (fullDetails) {
-          const isCommercialPlace = Boolean(
-            fullDetails.primaryType &&
-              !/^(street_address|route|locality|sublocality|neighborhood|postal_code|administrative_area)/.test(
-                fullDetails.primaryType
-              )
+          const isAreaOnly = isGeographicPlaceType(
+            fullDetails.primaryType,
+            resolved.types
           );
-          applyResolvedDetailsToForm(fullDetails, {
-            autoPopulateShop: isCommercialPlace,
-          });
+          if (!isAreaOnly) {
+            upsertSearchedShopMarker(fullDetails, resolved.types);
+            applyResolvedDetailsToForm(fullDetails, {
+              autoPopulateShop: true,
+            });
+          } else {
+            setSelectedDiscoveredShopId(null);
+            setSelectedPlaceDetails(null);
+            applyResolvedDetailsToForm(fullDetails, {
+              autoPopulateShop: false,
+            });
+            setGpsStatusMsg(
+              lang === 'kn'
+                ? `${fullDetails.name || resolved.formattedAddress} ಪ್ರದೇಶಕ್ಕೆ ನಕ್ಷೆ ಸರಿಸಲಾಗಿದೆ — ನಿಮ್ಮ ದಿನಸಿ ಅಂಗಡಿ ಐಕಾನ್ ಕ್ಲಿಕ್ ಮಾಡಿ.`
+                : `Map moved to ${fullDetails.name || resolved.formattedAddress}. Click your grocery shop icon on the map to fetch full details and confirm.`
+            );
+          }
           return;
         }
       } catch {
         // Fall through to resolved autocomplete fields
       }
+    }
+
+    const isAreaOnly = isGeographicPlaceType(
+      resolved.primaryType,
+      resolved.types
+    );
+    const hasShopName = Boolean(
+      mode === 'shop' && !isAreaOnly && resolved.name?.trim()
+    );
+
+    if (hasShopName && resolved.placeId) {
+      const shopDetails: FetchedPlaceDetails = {
+        id: resolved.placeId,
+        name: resolved.name!.trim(),
+        formattedAddress: resolved.formattedAddress,
+        lat: resolved.lat,
+        lng: resolved.lng,
+        fields: resolved.fields,
+        primaryType: resolved.primaryType ?? null,
+        primaryTypeDisplayName: null,
+        phone: null,
+        openingHoursText: null,
+        googleMapsURI: null,
+        source: 'google_places',
+      };
+      upsertSearchedShopMarker(shopDetails, resolved.types);
+      applyResolvedDetailsToForm(shopDetails, { autoPopulateShop: true });
+      return;
     }
 
     setPin({ lat: resolved.lat, lng: resolved.lng });
@@ -969,7 +1119,9 @@ export const RegistrationLocationPicker: React.FC<
         !isGmpAuthFailed()
       ) {
         try {
-          candidates = await searchGooglePlacesText(placesLib, q, pin);
+          candidates = await searchGooglePlacesText(placesLib, q, pin, {
+            shopMode: mode === 'shop',
+          });
         } catch {
           candidates = await searchNominatimPlaces(q);
         }
@@ -980,10 +1132,29 @@ export const RegistrationLocationPicker: React.FC<
       if (candidates.length === 0) {
         setManualSearchError(
           lang === 'kn'
-            ? `"${q}" ಗೆ ಯಾವುದೇ ಸ್ಥಳ ಕಂಡುಬಂದಿಲ್ಲ.`
-            : `No matching location found for "${q}". Try adding your city (e.g., "Gandhi Bazaar, Shivamogga").`
+            ? `"${q}" ಗೆ ಯಾವುದೇ ದಿನಸಿ ಅಂಗಡಿ ಅಥವಾ ಸ್ಥಳ ಕಂಡುಬಂದಿಲ್ಲ.`
+            : mode === 'shop'
+              ? `No matching grocery shop or area found for "${q}". Try adding your town/area (e.g., "Sri Lakshmi Kirana, Shivamogga").`
+              : `No matching location found for "${q}". Try adding your city (e.g., "Gandhi Bazaar, Shivamogga").`
         );
         return;
+      }
+
+      // In shop mode, immediately render all matching grocery shop candidates on the map
+      // and pan the map to the remote location so the owner can see & click their exact shop icon!
+      if (mode === 'shop') {
+        const matchedMapShops = candidates
+          .map((c) => candidateToNearbyGoogleShop(c, pin.lat, pin.lng))
+          .filter((s): s is NearbyGoogleShop => s !== null);
+
+        if (matchedMapShops.length > 0) {
+          setSearchedShops(matchedMapShops);
+        }
+
+        const primaryFocus = matchedMapShops[0] ?? candidates[0];
+        setPin({ lat: primaryFocus.lat, lng: primaryFocus.lng });
+        setCameraTrigger((n) => n + 1);
+        setHasInteractedWithPin(true);
       }
 
       const mapped: AutocompleteOption[] = candidates.map((c, idx) => ({
@@ -993,12 +1164,20 @@ export const RegistrationLocationPicker: React.FC<
         fullText: c.displayName,
         source: 'nominatim' as const,
         nominatimCandidate: c,
+        types: c.types,
       }));
 
       if (mapped.length === 1) {
         await handleSelectAutocomplete(mapped[0]);
       } else {
         setManualSearchResults(mapped);
+        if (mode === 'shop') {
+          setGpsStatusMsg(
+            lang === 'kn'
+              ? 'ನಕ್ಷೆಯಲ್ಲಿ ತೋರಿಸಲಾದ ನಿಮ್ಮ ದಿನಸಿ ಅಂಗಡಿ ಐಕಾನ್ ಅನ್ನು ಕ್ಲಿಕ್ ಮಾಡಿ ವಿವರ ದೃಢೀಕರಿಸಿ.'
+              : 'Map moved to search results. Click your grocery shop icon on the map (or choose from the list) to fetch all details and confirm.'
+          );
+        }
       }
     } catch {
       setManualSearchError(
@@ -1118,8 +1297,8 @@ export const RegistrationLocationPicker: React.FC<
               placeholder={
                 mode === 'shop'
                   ? lang === 'kn'
-                    ? 'ಅಂಗಡಿ ಹೆಸರು, ರಸ್ತೆ ಅಥವಾ ಪ್ರದೇಶ ಹುಡುಕಿ...'
-                    : 'Search shop name, street, or area (press Enter or Search)...'
+                    ? 'ನಿಮ್ಮ ದಿನಸಿ/ಕಿರಾಣಿ ಅಂಗಡಿ ಹೆಸರು ಅಥವಾ ಪ್ರದೇಶ ಹುಡುಕಿ...'
+                    : 'Search your grocery/kirana shop name or shop area (e.g., "Lakshmi Kirana, Shivamogga")...'
                   : lang === 'kn'
                     ? 'ನಿಮ್ಮ ವಿಳಾಸ, ರಸ್ತೆ ಅಥವಾ ಪ್ರದೇಶ ಹುಡುಕಿ...'
                     : 'Search your street, apartment, or area...'
@@ -1139,6 +1318,7 @@ export const RegistrationLocationPicker: React.FC<
                     autocomplete.resetSession();
                     setManualSearchResults([]);
                     setManualSearchError(null);
+                    setSearchedShops([]);
                     setShowDropdown(false);
                   }}
                   aria-label="Clear search"
@@ -1285,14 +1465,21 @@ export const RegistrationLocationPicker: React.FC<
                 zoom={16}
               />
 
-              {/* Discovered Nearby Shops & Commercial Establishments (Shop Mode) */}
+              {/* Discovered & Searched Grocery/Kirana Shops (Shop Mode) */}
               {mode === 'shop' &&
-                discoveredShops.map((shop) => (
+                visibleMapShops.map((shop) => (
                   <DiscoveredPlaceMarker
                     key={shop.id}
                     shop={shop}
                     lang={lang}
                     isSelected={selectedDiscoveredShopId === shop.id}
+                    isConfirmedForShop={
+                      selectedDiscoveredShopId === shop.id && isConfirmed
+                    }
+                    hasDuplicateConflict={
+                      selectedDiscoveredShopId === shop.id &&
+                      Boolean(proximityConflict)
+                    }
                     fetchingDetails={
                       fetchingPlaceDetails &&
                       selectedDiscoveredShopId === shop.id
@@ -1384,7 +1571,7 @@ export const RegistrationLocationPicker: React.FC<
                 pin={pin}
                 cameraTrigger={cameraTrigger}
                 existingShops={displayShops}
-                discoveredShops={mode === 'shop' ? discoveredShops : []}
+                discoveredShops={mode === 'shop' ? visibleMapShops : []}
                 selectedExistingShopId={selectedExistingShopId}
                 selectedDiscoveredShopId={selectedDiscoveredShopId}
                 heightClassName="h-[255px]"
@@ -1422,7 +1609,7 @@ export const RegistrationLocationPicker: React.FC<
             {mode === 'shop' && (
               <span className="inline-flex items-center gap-1 font-medium text-[#0F766E]">
                 <span className="h-2.5 w-2.5 rounded-full bg-[#0F766E]" />
-                Nearby Shops ({discoveredShops.length})
+                Grocery Shops ({visibleMapShops.length})
               </span>
             )}
           </div>
@@ -1440,7 +1627,7 @@ export const RegistrationLocationPicker: React.FC<
                 ) : (
                   <RefreshCw className="h-2.5 w-2.5" />
                 )}
-                <span>Scan Nearby</span>
+                <span>Scan Grocery Shops</span>
               </button>
             )}
             <span className="font-mono text-[10px] tabular-nums text-[#6E736C]">
@@ -1450,16 +1637,16 @@ export const RegistrationLocationPicker: React.FC<
         </div>
       </div>
 
-      {/* Quick-Pick Strip of Discovered Nearby Shops & Commercial Establishments (Shop Mode) */}
-      {mode === 'shop' && discoveredShops.length > 0 && (
+      {/* Quick-Pick Strip of Nearby & Searched Grocery Shops (Shop Mode) */}
+      {mode === 'shop' && visibleMapShops.length > 0 && (
         <div className="rounded-xl border border-[#DCE6DF] bg-white px-3 py-2 space-y-1.5">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-semibold text-[#1F241F]">
-              Nearby Shops &amp; Establishments ({discoveredShops.length}) — click a marker or chip to auto-fill:
+              Grocery &amp; Kirana Shops ({visibleMapShops.length}) — click a map icon or shop below to fetch details &amp; confirm:
             </span>
           </div>
           <div className="flex gap-1.5 overflow-x-auto pb-1 soft-scroll">
-            {discoveredShops.slice(0, 10).map((shop) => {
+            {visibleMapShops.slice(0, 12).map((shop) => {
               const active = selectedDiscoveredShopId === shop.id;
               return (
                 <button
@@ -1472,15 +1659,17 @@ export const RegistrationLocationPicker: React.FC<
                       : 'border-[#DCE6DF] bg-[#FCFBF7] text-[#1F241F] hover:border-[#0F766E]/60 hover:bg-[#F0FDFA]'
                   }`}
                 >
-                  <Building2 className="h-3 w-3 shrink-0" />
-                  <span className="max-w-[150px] truncate">{shop.name}</span>
-                  <span
-                    className={`text-[10px] tabular-nums ${
-                      active ? 'text-white/85' : 'text-[#5F645E]'
-                    }`}
-                  >
-                    {shop.distanceKm} km
-                  </span>
+                  <Store className="h-3 w-3 shrink-0" />
+                  <span className="max-w-[160px] truncate">{shop.name}</span>
+                  {shop.distanceKm > 0 && (
+                    <span
+                      className={`text-[10px] tabular-nums ${
+                        active ? 'text-white/85' : 'text-[#5F645E]'
+                      }`}
+                    >
+                      {shop.distanceKm} km
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -1488,7 +1677,7 @@ export const RegistrationLocationPicker: React.FC<
         </div>
       )}
 
-      {mode === 'shop' && discoveryNote && discoveredShops.length === 0 && (
+      {mode === 'shop' && discoveryNote && visibleMapShops.length === 0 && (
         <p className="text-[11px] text-[#5F645E]">{discoveryNote}</p>
       )}
 

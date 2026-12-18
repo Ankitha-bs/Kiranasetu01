@@ -11,7 +11,8 @@
         "role": { "type": "string", "enum": ["customer", "owner"] },
         "shopId": {
           "type": "string",
-          "enum": ["malgudi-angadi", "akki-bele-house", "sakkare-spice", "chitha-express"]
+          "maxLength": 64,
+          "description": "Assigned Kirana shop identifier slug (preset or newly registered shop)."
         },
         "phone": { "type": "string", "maxLength": 24 },
         "address": { "type": "string", "maxLength": 240 },

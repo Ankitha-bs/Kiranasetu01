@@ -309,6 +309,59 @@ export function formatAuthError(err: unknown): {
   }
 }
 
+export function formatFirestoreCheckoutError(
+  err: unknown,
+  lang: 'en' | 'kn' = 'en'
+): string {
+  const rawMessage = err instanceof Error ? err.message : String(err ?? '');
+  if (!rawMessage) {
+    return lang === 'kn'
+      ? 'ನಿಮ್ಮ ಆರ್ಡರ್ ಸಲ್ಲಿಸಲು ಸಾಧ್ಯವಾಗಲಿಲ್ಲ. ದಯವಿಟ್ಟು ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ.'
+      : 'Could not submit your order. Please try again.';
+  }
+
+  // Unwrap structured FirestoreErrorInfo thrown by handleFirestoreError
+  if (rawMessage.startsWith('{') && rawMessage.includes('"operationType"')) {
+    try {
+      const parsed = JSON.parse(rawMessage) as Partial<FirestoreErrorInfo>;
+      const innerErr = (parsed.error || '').toLowerCase();
+      if (
+        innerErr.includes('permission') ||
+        innerErr.includes('insufficient')
+      ) {
+        return lang === 'kn'
+          ? 'ಆರ್ಡರ್ ಅನುಮತಿ ಪರಿಶೀಲನೆ ವಿಫಲವಾಗಿದೆ. ದಯವಿಟ್ಟು ನಿಮ್ಮ ಹೆಸರು, 10-ಅಂಕಿಯ ಮೊಬೈಲ್ ಸಂಖ್ಯೆ ಮತ್ತು ವಿಳಾಸವನ್ನು ಪರಿಶೀಲಿಸಿ ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ.'
+          : 'Unable to save order due to account or field permission verification. Please confirm your sign-in, 10-digit mobile number, and delivery details, then try again.';
+      }
+      if (isFirestoreNetworkError(new Error(parsed.error || ''))) {
+        return lang === 'kn'
+          ? 'ನೆಟ್‌ವರ್ಕ್ ಸಂಪರ್ಕ ವಿಳಂಬವಾಗಿದೆ. ದಯವಿಟ್ಟು ಇಂಟರ್ನೆಟ್ ಪರಿಶೀಲಿಸಿ ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ.'
+          : 'Network connection timed out while saving your order. Please check your connection and try again.';
+      }
+    } catch {
+      // Fall through to generic friendly handling
+    }
+    return lang === 'kn'
+      ? 'ಆರ್ಡರ್ ಉಳಿಸಲು ಸಾಧ್ಯವಾಗಲಿಲ್ಲ. ದಯವಿಟ್ಟು ಕೆಲವು ಕ್ಷಣಗಳ ನಂತರ ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ.'
+      : 'Could not save your order right now. Please verify your details and try again.';
+  }
+
+  if (isFirestoreNetworkError(err)) {
+    return lang === 'kn'
+      ? 'ನೆಟ್‌ವರ್ಕ್ ಸಂಪರ್ಕ ವಿಳಂಬವಾಗಿದೆ. ದಯವಿಟ್ಟು ಇಂಟರ್ನೆಟ್ ಪರಿಶೀಲಿಸಿ ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ.'
+      : 'Network connection timed out while placing your order. Please check your connection and try again.';
+  }
+
+  const lower = rawMessage.toLowerCase();
+  if (lower.includes('permission') || lower.includes('insufficient')) {
+    return lang === 'kn'
+      ? 'ಆರ್ಡರ್ ಅನುಮತಿ ಪರಿಶೀಲನೆ ವಿಫಲವಾಗಿದೆ. ದಯವಿಟ್ಟು ನಿಮ್ಮ ಖಾತೆ ಮತ್ತು ವಿವರಗಳನ್ನು ಪರಿಶೀಲಿಸಿ.'
+      : 'Order permission check failed. Please verify your signed-in account, mobile number, and delivery details, then try again.';
+  }
+
+  return rawMessage;
+}
+
 export async function testFirestoreConnection(): Promise<boolean> {
   try {
     return await withFirestoreTimeout(

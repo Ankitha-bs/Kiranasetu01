@@ -16,6 +16,7 @@ import { CustomerProfile, Language } from '../types';
 import {
   updateUserAccountProfile,
   upsertCustomerProfileDoc,
+  validateCustomerAddressServer,
 } from '../services/kiranaDb';
 
 interface CustomerProfileModalProps {
@@ -46,6 +47,13 @@ export const CustomerProfileModal: React.FC<CustomerProfileModalProps> = ({
   const [savedOk, setSavedOk] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const hasSavedCoordinates =
+    typeof profile.lat === 'number' &&
+    Number.isFinite(profile.lat) &&
+    typeof profile.lng === 'number' &&
+    Number.isFinite(profile.lng) &&
+    !(Math.abs(profile.lat) < 0.0001 && Math.abs(profile.lng) < 0.0001);
+
   useEffect(() => {
     if (isOpen) {
       setName(profile.name);
@@ -62,18 +70,67 @@ export const CustomerProfileModal: React.FC<CustomerProfileModalProps> = ({
     e.preventDefault();
     setError(null);
     setSavedOk(false);
-    if (!name.trim()) {
-      setError('Please enter your full name.');
+    const cleanName = name.trim();
+    const cleanAddress = address.trim();
+
+    if (cleanName.length < 2) {
+      setError(
+        lang === 'kn'
+          ? 'ದಯವಿಟ್ಟು ನಿಮ್ಮ ಪೂರ್ಣ ಹೆಸರನ್ನು ನಮೂದಿಸಿ (ಕನಿಷ್ಠ 2 ಅಕ್ಷರಗಳು).'
+          : 'Please enter your full name (at least 2 characters).'
+      );
+      return;
+    }
+
+    if (cleanAddress.length < 5) {
+      setError(
+        lang === 'kn'
+          ? 'ಮಾನ್ಯವಾದ ವಿತರಣಾ ವಿಳಾಸ ಕಡ್ಡಾಯವಾಗಿದೆ (ಕನಿಷ್ಠ 5 ಅಕ್ಷರಗಳು).'
+          : 'A valid delivery address (at least 5 characters) is mandatory and cannot be empty.'
+      );
+      return;
+    }
+
+    const addressWasEditedManually =
+      cleanAddress !== (profile.address ?? '').trim();
+
+    if (!hasSavedCoordinates || addressWasEditedManually) {
+      setError(
+        lang === 'kn'
+          ? 'ನಿಖರ ಅಕ್ಷಾಂಶ/ರೇಖಾಂಶ (GPS) ದೃಢೀಕರಿಸಲು ಕೆಳಗಿನ "Google Maps ನಲ್ಲಿ ವಿಳಾಸ ಪಿನ್ ಮಾಡಿ / ನವೀಕರಿಸಿ" ಬಟನ್ ಬಳಸಿ.'
+          : 'Please use "Update / Pin Address on Google Maps" below to confirm your address and map coordinates.'
+      );
       return;
     }
 
     setSaving(true);
     try {
+      const serverCheck = await validateCustomerAddressServer({
+        formattedAddress: cleanAddress,
+        lat: profile.lat!,
+        lng: profile.lng!,
+        houseNumber: '',
+        streetName: '',
+        area: '',
+        landmark: '',
+        city: '',
+        pincode: '',
+      });
+      if (!serverCheck.valid) {
+        setError(
+          serverCheck.error ||
+            'Your delivery address and Google Maps coordinates could not be verified.'
+        );
+        return;
+      }
+
       const updated: CustomerProfile = {
         ...profile,
-        name: name.trim(),
+        name: cleanName,
         mobile: mobile.trim(),
-        address: address.trim(),
+        address: serverCheck.normalizedAddress || cleanAddress,
+        lat: profile.lat,
+        lng: profile.lng,
         updatedAtMs: Date.now(),
       };
 
@@ -142,7 +199,7 @@ export const CustomerProfileModal: React.FC<CustomerProfileModalProps> = ({
 
           <div>
             <label className="block text-xs font-semibold text-[#1F241F] mb-1">
-              {lang === 'en' ? 'Full Name' : 'ಪೂರ್ಣ ಹೆಸರು'}
+              {lang === 'en' ? 'Full Name *' : 'ಪೂರ್ಣ ಹೆಸರು *'}
             </label>
             <input
               type="text"
@@ -172,16 +229,31 @@ export const CustomerProfileModal: React.FC<CustomerProfileModalProps> = ({
           </div>
 
           <div>
-            <label className="block text-xs font-semibold text-[#1F241F] mb-1">
-              <span className="inline-flex items-center gap-1">
-                <MapPin className="w-3.5 h-3.5 text-[#236B48]" />
-                {lang === 'en' ? 'Default Neighborhood Address' : 'ವಿಳಾಸ'}
-              </span>
-            </label>
+            <div className="flex items-center justify-between gap-2 mb-1">
+              <label className="block text-xs font-semibold text-[#1F241F]">
+                <span className="inline-flex items-center gap-1">
+                  <MapPin className="w-3.5 h-3.5 text-[#236B48]" />
+                  {lang === 'en'
+                    ? 'Confirmed Delivery Address *'
+                    : 'ದೃಢೀಕೃತ ವಿತರಣಾ ವಿಳಾಸ *'}
+                </span>
+              </label>
+              {hasSavedCoordinates ? (
+                <span className="text-[10px] font-mono text-[#236B48] tabular-nums">
+                  {profile.lat!.toFixed(4)}, {profile.lng!.toFixed(4)}
+                </span>
+              ) : (
+                <span className="text-[10px] font-semibold text-[#B84A27]">
+                  {lang === 'en' ? 'Pin required' : 'ಪಿನ್ ಅಗತ್ಯವಿದೆ'}
+                </span>
+              )}
+            </div>
             <input
               type="text"
               value={address}
               onChange={(e) => setAddress(e.target.value)}
+              required
+              minLength={5}
               placeholder="#42, 4th Main, Gandhi Bazaar"
               className="w-full px-3.5 py-2 rounded-xl bg-[#FCFBF7] border border-[#ECE7DC] text-sm text-[#1F241F] focus:outline-none focus:border-[#236B48]"
             />
@@ -196,8 +268,8 @@ export const CustomerProfileModal: React.FC<CustomerProfileModalProps> = ({
               <MapPin className="w-3.5 h-3.5" />
               <span>
                 {lang === 'en'
-                  ? 'Manage Saved Addresses (Home / Work / Other) & Map Pin'
-                  : 'ಉಳಿಸಿದ ವಿಳಾಸಗಳು ಮತ್ತು ನಕ್ಷೆ ಪಿನ್ ನಿರ್ವಹಿಸಿ'}
+                  ? 'Update / Pin Address on Google Maps (Home / Work / Other)'
+                  : 'Google Maps ನಲ್ಲಿ ವಿಳಾಸ ಪಿನ್ ಮಾಡಿ / ನವೀಕರಿಸಿ'}
               </span>
             </button>
           </div>

@@ -50,6 +50,7 @@ import {
   deleteCustomerAddress,
   saveCustomerAddress,
   selectDefaultCustomerAddress,
+  validateCustomerAddressServer,
 } from '../services/kiranaDb';
 import { DEFAULT_MAP_CENTER, KiranaGoogleMap } from './NearbyShopsMap';
 import {
@@ -626,6 +627,14 @@ export const LocationSelectorModal: React.FC<LocationSelectorModalProps> = ({
   };
 
   const handleDeleteSaved = async (addr: SavedAddress) => {
+    if (savedAddresses.length <= 1) {
+      setSaveError(
+        lang === 'kn'
+          ? 'ಕನಿಷ್ಠ ಒಂದು ವಿತರಣಾ ವಿಳಾಸ ಕಡ್ಡಾಯವಾಗಿದೆ. ಬದಲಾಯಿಸಲು ವಿಳಾಸವನ್ನು ಸಂಪಾದಿಸಿ ಅಥವಾ ಹೊಸ ವಿಳಾಸ ಸೇರಿಸಿ.'
+          : 'At least one delivery address is mandatory. Edit this address or add a new address before removing it.'
+      );
+      return;
+    }
     setDeletingId(addr.id);
     setSaveError(null);
     try {
@@ -648,21 +657,40 @@ export const LocationSelectorModal: React.FC<LocationSelectorModalProps> = ({
     e.preventDefault();
     setSaveError(null);
 
-    const formatted =
-      formatStructuredAddress(fields) ||
-      detectedSummary.trim().slice(0, 240);
+    const formatted = (
+      formatStructuredAddress(fields) || detectedSummary.trim()
+    ).slice(0, 240);
 
-    if (!formatted) {
+    if (formatted.trim().length < 5) {
       setSaveError(
         lang === 'kn'
-          ? 'ದಯವಿಟ್ಟು ಕನಿಷ್ಠ ಬೀದಿ, ಪ್ರದೇಶ ಅಥವಾ ನಗರವನ್ನು ನಮೂದಿಸಿ.'
-          : 'Please enter at least your area, street, or city before confirming.'
+          ? 'ದಯವಿಟ್ಟು ಕನಿಷ್ಠ ಬೀದಿ, ಪ್ರದೇಶ ಅಥವಾ ನಗರವನ್ನು ನಮೂದಿಸಿ (ಕನಿಷ್ಠ 5 ಅಕ್ಷರಗಳು).'
+          : 'Please enter a complete street, area, and city (at least 5 characters) before confirming.'
       );
       return;
     }
 
     setSaving(true);
     try {
+      const serverCheck = await validateCustomerAddressServer({
+        formattedAddress: formatted,
+        lat: pinLocation.lat,
+        lng: pinLocation.lng,
+        houseNumber: fields.houseNumber,
+        streetName: fields.streetName,
+        area: fields.area,
+        landmark: fields.landmark,
+        city: fields.city,
+        pincode: fields.pincode,
+      });
+      if (!serverCheck.valid) {
+        setSaveError(
+          serverCheck.error ||
+            'Please verify a valid delivery address and map pin before saving.'
+        );
+        return;
+      }
+
       const saved = await saveCustomerAddress(
         uid,
         {
@@ -674,9 +702,9 @@ export const LocationSelectorModal: React.FC<LocationSelectorModalProps> = ({
           landmark: fields.landmark,
           city: fields.city,
           pincode: fields.pincode,
-          formattedAddress: formatted,
-          lat: pinLocation.lat,
-          lng: pinLocation.lng,
+          formattedAddress: serverCheck.normalizedAddress || formatted,
+          lat: Number(pinLocation.lat.toFixed(6)),
+          lng: Number(pinLocation.lng.toFixed(6)),
           setAsDefault: true,
         },
         savedAddresses,

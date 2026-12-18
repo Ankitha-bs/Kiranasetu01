@@ -40,6 +40,13 @@ export interface PlaceSearchCandidate {
   fields: AddressFormFields;
   placeId?: string;
   matchType?: 'exact' | 'normalized' | 'broader_area';
+  primaryType?: string | null;
+  primaryTypeDisplayName?: string | null;
+  types?: string[];
+  rating?: number | null;
+  userRatingCount?: number | null;
+  googleMapsURI?: string | null;
+  source?: 'google_places' | 'nominatim';
 }
 
 interface NominatimAddressRaw {
@@ -539,19 +546,32 @@ const OSM_TYPE_LABELS: Record<string, string> = {
   grocery: 'Grocery Store',
   convenience: 'Convenience / Kirana Store',
   supermarket: 'Supermarket',
-  general: 'General Store',
-  department_store: 'Department Store',
-  bakery: 'Bakery & Confectionery',
-  wholesale: 'Wholesale Store',
-  mall: 'Shopping Complex',
-  variety_store: 'Variety Store',
-  chemist: 'Chemist / Pharmacy',
-  pharmacy: 'Pharmacy',
   greengrocer: 'Produce / Vegetable Shop',
   dairy: 'Dairy & Milk Parlour',
   spices: 'Spices & Condiments',
-  beverages: 'Beverages Store',
 };
+
+const CLIENT_OSM_EXCLUDED_AMENITIES = new Set([
+  'restaurant',
+  'cafe',
+  'fast_food',
+  'food_court',
+  'canteen',
+  'ice_cream',
+  'bar',
+  'pub',
+  'pharmacy',
+  'clinic',
+  'hospital',
+  'bank',
+  'fuel',
+]);
+
+const CLIENT_NON_GROCERY_NAME_RE =
+  /\b(chats?|chaat|canteen|caf[eé]|restaurant|hotel|tiffin|darshini|sweets?|bakery|bakers|cake|ice\s*cream|juice|tea\s*stall|chai|biryani|fast\s*food|dhaba|mess|bar|wine|liquor|pharmacy|medicals?|chemist|clinic|hospital|hardware|paints?|timber|plywood|electricals?|electronics|mobile|mobiles|jewell?ery|jewellers?|textiles?|garments?|saree|tailor|salon|parlour|parlor|furniture|footwear|shoes?|auto\s*parts|tyres?|motors|garage)\b/i;
+const CLIENT_TRADERS_NAME_RE = /\btraders\b/i;
+const CLIENT_EXPLICIT_GROCERY_NAME_RE =
+  /\b(kirana|grocery|groceries|provisions?|super\s*market|supermarket|hypermarket|mini\s*mart|mart|ration|departmental)\b/i;
 
 /**
  * Fallback discovery of nearby shops & commercial establishments via local /api/osm/nearby-shops
@@ -622,13 +642,37 @@ export async function searchNearbyOsmShopsFallback(params: {
 
     const shopTag = (tags.shop || '').trim().toLowerCase();
     const amenityTag = (tags.amenity || '').trim().toLowerCase();
-    let category: GoogleShopCategory = 'commercial_shop';
+    if (amenityTag && CLIENT_OSM_EXCLUDED_AMENITIES.has(amenityTag)) continue;
+    if (
+      CLIENT_NON_GROCERY_NAME_RE.test(rawName) &&
+      !CLIENT_EXPLICIT_GROCERY_NAME_RE.test(rawName)
+    ) {
+      continue;
+    }
+    if (
+      CLIENT_TRADERS_NAME_RE.test(rawName) &&
+      !CLIENT_EXPLICIT_GROCERY_NAME_RE.test(rawName) &&
+      shopTag !== 'supermarket' &&
+      shopTag !== 'grocery'
+    ) {
+      continue;
+    }
+
+    let category: GoogleShopCategory | null = null;
     if (shopTag === 'supermarket') category = 'supermarket';
     else if (shopTag === 'grocery') category = 'grocery_store';
-    else if (shopTag === 'convenience') category = 'convenience_store';
+    else if (
+      shopTag === 'convenience' ||
+      shopTag === 'greengrocer' ||
+      shopTag === 'dairy' ||
+      shopTag === 'spices'
+    ) {
+      category = shopTag === 'convenience' ? 'convenience_store' : 'grocery_store';
+    }
+    if (!category) continue;
 
     const distKm = computeDistanceKm(lat, lng, elLat, elLng);
-    if (distKm > radiusKm + 0.3) continue;
+    if (distKm > radiusKm) continue;
 
     const norm = rawName.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
     const overlapsReg = registeredShops.some((reg) => {

@@ -1986,7 +1986,7 @@ async function startServer() {
     return task;
   }
 
-  // Strictly relevant retail grocery OSM tags (plus general commercial/retail when includeCommercial=1)
+  // Strictly grocery & kirana retail OSM tags
   const SERVER_ALLOWED_OSM_SHOPS = new Set([
     'convenience',
     'grocery',
@@ -1996,18 +1996,49 @@ async function startServer() {
     'convenience',
     'grocery',
     'supermarket',
-    'general',
-    'department_store',
-    'bakery',
-    'wholesale',
-    'mall',
-    'variety_store',
-    'chemist',
     'greengrocer',
     'dairy',
     'spices',
-    'beverages',
   ]);
+  const SERVER_EXCLUDED_AMENITIES = new Set([
+    'restaurant',
+    'cafe',
+    'fast_food',
+    'food_court',
+    'canteen',
+    'ice_cream',
+    'bar',
+    'pub',
+    'pharmacy',
+    'clinic',
+    'hospital',
+    'bank',
+    'fuel',
+  ]);
+  const SERVER_NON_GROCERY_NAME_RE =
+    /\b(chats?|chaat|canteen|caf[eé]|restaurant|hotel|tiffin|darshini|sweets?|bakery|bakers|cake|ice\s*cream|juice|tea\s*stall|chai|biryani|fast\s*food|dhaba|mess|bar|wine|liquor|pharmacy|medicals?|chemist|clinic|hospital|hardware|paints?|timber|plywood|electricals?|electronics|mobile|mobiles|jewell?ery|jewellers?|textiles?|garments?|saree|tailor|salon|parlour|parlor|furniture|footwear|shoes?|auto\s*parts|tyres?|motors|garage)\b/i;
+  const SERVER_TRADERS_NAME_RE = /\btraders\b/i;
+  const SERVER_EXPLICIT_GROCERY_NAME_RE =
+    /\b(kirana|grocery|groceries|provisions?|super\s*market|supermarket|hypermarket|mini\s*mart|mart|ration|departmental)\b/i;
+
+  function isOsmGroceryCandidate(tags: Record<string, string | undefined>, shopTag: string, amenityTag: string): boolean {
+    if (amenityTag && SERVER_EXCLUDED_AMENITIES.has(amenityTag)) return false;
+    const rawName = (tags.name || tags['name:en'] || '').trim();
+    if (!rawName) return false;
+    if (SERVER_NON_GROCERY_NAME_RE.test(rawName)) {
+      // Allow only if explicitly labeled as a supermarket/kirana/grocery store and not an eatery amenity
+      if (!SERVER_EXPLICIT_GROCERY_NAME_RE.test(rawName)) return false;
+    }
+    if (
+      SERVER_TRADERS_NAME_RE.test(rawName) &&
+      !SERVER_EXPLICIT_GROCERY_NAME_RE.test(rawName) &&
+      shopTag !== 'supermarket' &&
+      shopTag !== 'grocery'
+    ) {
+      return false;
+    }
+    return true;
+  }
 
   function buildSafeOverpassShopQuery(
     lat: number,
@@ -2024,10 +2055,10 @@ async function startServer() {
     const east = Math.min(180, lng + lngDelta).toFixed(5);
 
     if (includeCommercial) {
-      return `[out:json][timeout:12][bbox:${south},${west},${north},${east}];(node["shop"~"^(convenience|grocery|supermarket|general|department_store|bakery|wholesale|mall|variety_store|chemist|greengrocer|dairy|spices|beverages)$"];way["shop"~"^(convenience|grocery|supermarket|general|department_store|bakery|wholesale|mall|variety_store|chemist|greengrocer|dairy|spices|beverages)$"];node["amenity"="pharmacy"];way["amenity"="pharmacy"];);out center tags;`;
+      return `[out:json][timeout:12][bbox:${south},${west},${north},${east}];(node["shop"~"^(convenience|grocery|supermarket|greengrocer|dairy|spices)$"];way["shop"~"^(convenience|grocery|supermarket|greengrocer|dairy|spices)$"];);out center tags;`;
     }
 
-    // Exact tag matches only: shop=convenience, shop=grocery (Kirana), and shop=supermarket (separate filter)
+    // Exact tag matches only: shop=convenience, shop=grocery (Kirana), and shop=supermarket
     return `[out:json][timeout:12][bbox:${south},${west},${north},${east}];(node["shop"="convenience"];way["shop"="convenience"];node["shop"="grocery"];way["shop"="grocery"];node["shop"="supermarket"];way["shop"="supermarket"];);out center tags;`;
   }
 
@@ -2055,7 +2086,7 @@ async function startServer() {
         : 3000;
 
       const radiusBucket = Math.round(radiusMeters / 250) * 250;
-      const cacheKey = `${includeCommercial ? 'v2c' : 'v2'}:${lat.toFixed(3)},${lng.toFixed(3)},${radiusBucket}`;
+      const cacheKey = `${includeCommercial ? 'v3c' : 'v3'}:${lat.toFixed(3)},${lng.toFixed(3)},${radiusBucket}`;
       const cached = overpassCache.get(cacheKey);
       if (cached && cached.expiresAt > Date.now()) {
         res.json(cached.payload);
@@ -2106,13 +2137,14 @@ async function startServer() {
             if (Array.isArray(parsed.elements)) {
               const seenIds = new Set<string>();
               const filtered = parsed.elements.filter((el) => {
-                const shopTag = (el.tags?.shop ?? '').trim().toLowerCase();
-                const amenityTag = (el.tags?.amenity ?? '').trim().toLowerCase();
+                const tags = el.tags ?? {};
+                const shopTag = (tags.shop ?? '').trim().toLowerCase();
+                const amenityTag = (tags.amenity ?? '').trim().toLowerCase();
                 const allowed = includeCommercial
-                  ? SERVER_COMMERCIAL_OSM_SHOPS.has(shopTag) ||
-                    amenityTag === 'pharmacy'
+                  ? SERVER_COMMERCIAL_OSM_SHOPS.has(shopTag)
                   : SERVER_ALLOWED_OSM_SHOPS.has(shopTag);
                 if (!allowed) return false;
+                if (!isOsmGroceryCandidate(tags, shopTag, amenityTag)) return false;
                 const elKey =
                   typeof el.type === 'string' && typeof el.id === 'number'
                     ? `${el.type}:${el.id}`

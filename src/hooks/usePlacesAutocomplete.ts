@@ -3,6 +3,7 @@ import { useMapsLibrary } from '@vis.gl/react-google-maps';
 import {
   isGmpAuthFailed,
   isGmpQuotaExceeded,
+  isNonGroceryBusiness,
   notifyGmpQuotaIfNeeded,
 } from '../services/googlePlacesService';
 import { AddressFormFields } from '../types';
@@ -19,8 +20,10 @@ export interface AutocompleteOption {
   source: 'google' | 'nominatim';
   /** Present for Google Places API (New) suggestions */
   placePrediction?: google.maps.places.PlacePrediction;
-  /** Present for Nominatim fallback candidates */
+  /** Present for Nominatim / Text Search candidates */
   nominatimCandidate?: PlaceSearchCandidate;
+  /** Google Place types attached to the prediction when available */
+  types?: string[];
 }
 
 export interface ResolvedAutocompletePlace {
@@ -30,6 +33,8 @@ export interface ResolvedAutocompletePlace {
   lng: number;
   fields: AddressFormFields;
   placeId?: string;
+  primaryType?: string | null;
+  types?: string[];
 }
 
 function extractFieldsFromGoogleComponents(
@@ -86,6 +91,7 @@ function extractFieldsFromGoogleComponents(
 export function usePlacesAutocomplete(options?: {
   biasCenter?: { lat: number; lng: number } | null;
   enabled?: boolean;
+  mode?: 'shop' | 'customer';
 }) {
   const placesLib = useMapsLibrary('places');
   const [inputValue, setInputValue] = useState('');
@@ -99,6 +105,7 @@ export function usePlacesAutocomplete(options?: {
   const requestSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
 
+  const mode = options?.mode ?? 'customer';
   const biasLatKey = options?.biasCenter
     ? options.biasCenter.lat.toFixed(3)
     : '';
@@ -152,7 +159,9 @@ export function usePlacesAutocomplete(options?: {
             includedRegionCodes: ['in'],
           };
 
-          if (biasLatKey && biasLngKey) {
+          // For customer address autocomplete, bias near current GPS/pin;
+          // For shop owners searching remotely from home, avoid tight home-radius bias.
+          if (mode !== 'shop' && biasLatKey && biasLngKey) {
             req.locationBias = {
               center: {
                 lat: Number(biasLatKey),
@@ -179,6 +188,15 @@ export function usePlacesAutocomplete(options?: {
                 pred.text?.text?.trim() ||
                 [mainText, secondaryText].filter(Boolean).join(', ');
               if (!fullText) return null;
+              const predTypes = Array.isArray(pred.types)
+                ? pred.types.map((t) => String(t))
+                : [];
+              if (
+                mode === 'shop' &&
+                isNonGroceryBusiness({ name: mainText, types: predTypes })
+              ) {
+                return null;
+              }
               return {
                 id: pred.placeId || `gp_${idx}_${mainText}`,
                 primaryText: mainText || fullText,
@@ -186,10 +204,11 @@ export function usePlacesAutocomplete(options?: {
                 fullText,
                 source: 'google' as const,
                 placePrediction: pred,
+                types: predTypes,
               };
             })
             .filter((x): x is NonNullable<typeof x> => x !== null)
-            .slice(0, 6);
+            .slice(0, 8);
 
           setSuggestions(mapped);
           setIsLoading(false);
@@ -237,7 +256,7 @@ export function usePlacesAutocomplete(options?: {
     return () => {
       window.clearTimeout(timer);
     };
-  }, [inputValue, placesLib, biasLatKey, biasLngKey, enabled]);
+  }, [inputValue, placesLib, biasLatKey, biasLngKey, enabled, mode]);
 
   useEffect(() => {
     return () => {
@@ -261,6 +280,8 @@ export function usePlacesAutocomplete(options?: {
               'formattedAddress',
               'location',
               'addressComponents',
+              'primaryType',
+              'types',
             ],
           });
 
@@ -298,6 +319,11 @@ export function usePlacesAutocomplete(options?: {
             lng,
             fields,
             placeId: typeof place.id === 'string' ? place.id : undefined,
+            primaryType:
+              typeof place.primaryType === 'string' ? place.primaryType : null,
+            types: Array.isArray(place.types)
+              ? place.types.map((t) => String(t))
+              : undefined,
           };
         }
 
@@ -311,6 +337,8 @@ export function usePlacesAutocomplete(options?: {
             lng: c.lng,
             fields: c.fields,
             placeId: c.placeId,
+            primaryType: c.primaryType ?? null,
+            types: c.types,
           };
         }
 

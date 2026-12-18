@@ -338,6 +338,7 @@ export interface PlacedOrder {
   customerEmail?: string;
   customerPhone: string;
   customerAddress: string;
+  items?: KiranaOrderItem[];
 }
 
 export type OsmShopCategory = 'convenience' | 'grocery' | 'supermarket';

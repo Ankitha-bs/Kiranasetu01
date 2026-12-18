@@ -1562,49 +1562,88 @@ export default function App() {
     targetStoreId: StoreId,
     includeProductIds: string[] = []
   ) => {
-    setLastOrder(null);
-    setGroceryListExclusionNotice(null);
-    setCartStoreId(targetStoreId);
-    setActiveStoreId(targetStoreId);
-    setView('catalogue');
-
     const targetCatalog = buildShopCatalog(
       targetStoreId,
       allShopsInventory[targetStoreId] ?? {}
     );
     const targetMap = Object.fromEntries(targetCatalog.map((p) => [p.id, p]));
 
-    setCart((prev) => {
-      const next = prev
-        .map((c) => {
-          const prod = targetMap[c.productId];
-          if (!prod || prod.priceUnavailable || prod.price <= 0) {
-            return { ...c, quantity: 0 };
-          }
-          const unitCfg = getUnitConfigForStore(prod, targetStoreId);
-          const cap = getStockQty(c.productId, targetStoreId);
-          return {
-            ...c,
-            quantity: snapToValidStep(c.quantity, unitCfg, cap),
-          };
-        })
-        .filter((c) => c.quantity > 0);
+    const requiredItems: CartItem[] = cart
+      .filter((c) => c.quantity > 0)
+      .map((c) => ({ ...c }));
 
-      for (const pid of includeProductIds) {
-        const prod = targetMap[pid];
-        if (!prod || prod.priceUnavailable || prod.price <= 0) continue;
-        const unitCfg = getUnitConfigForStore(prod, targetStoreId);
-        const cap = getStockQty(pid, targetStoreId);
-        if (
-          !next.some((c) => c.productId === pid) &&
-          cap >= unitCfg.minOrderBaseQty
-        ) {
-          next.push({ productId: pid, quantity: unitCfg.minOrderBaseQty });
-        }
-      }
-      return next;
+    for (const pid of includeProductIds) {
+      if (requiredItems.some((c) => c.productId === pid)) continue;
+      const prod =
+        targetMap[pid] ||
+        activeCatalogMap[pid] ||
+        cartCatalogMap[pid] ||
+        PRODUCTS.find((p) => p.id === pid);
+      const minQty = prod ? deriveDefaultUnitConfig(prod).minOrderBaseQty : 1;
+      requiredItems.push({ productId: pid, quantity: minQty });
+    }
+
+    const allAvailableInFull = requiredItems.every((req) => {
+      const prod = targetMap[req.productId];
+      if (!prod || prod.priceUnavailable || prod.price <= 0) return false;
+      const cap = getStockQty(req.productId, targetStoreId);
+      return cap >= req.quantity;
     });
 
+    if (!allAvailableInFull) {
+      // Preserve original basket safely & route through Smart Basket Fulfillment review
+      if (includeProductIds.length > 0) {
+        setTempMissingItems((prev) => {
+          const next = [...prev];
+          for (const pid of includeProductIds) {
+            if (
+              cart.some((c) => c.productId === pid && c.quantity > 0) ||
+              next.some((c) => c.productId === pid)
+            ) {
+              continue;
+            }
+            const prod =
+              activeCatalogMap[pid] ||
+              cartCatalogMap[pid] ||
+              PRODUCTS.find((p) => p.id === pid);
+            const minQty = prod
+              ? deriveDefaultUnitConfig(prod).minOrderBaseQty
+              : 1;
+            next.push({ productId: pid, quantity: minQty });
+          }
+          return next;
+        });
+      }
+      setSmartBasketInitialStep('matches');
+      setSmartBasketInitialQuery('');
+      setIsSmartBasketOpen(true);
+      showToast(
+        lang === 'kn'
+          ? 'ನಿಮ್ಮ ಮೂಲ ಬುಟ್ಟಿಯನ್ನು ಉಳಿಸಲಾಗಿದೆ — ಎಲ್ಲಾ ವಸ್ತುಗಳಿರುವ ತೆರೆದ ಅಂಗಡಿಯನ್ನು ಪರಿಶೀಲಿಸಿ'
+          : 'Original basket preserved — review single-shop availability in Smart Basket Fulfillment'
+      );
+      return;
+    }
+
+    setLastOrder(null);
+    setGroceryListExclusionNotice(null);
+    setCartStoreId(targetStoreId);
+    setActiveStoreId(targetStoreId);
+    setView('catalogue');
+
+    setCart(
+      requiredItems.map((c) => {
+        const prod = targetMap[c.productId]!;
+        const unitCfg = getUnitConfigForStore(prod, targetStoreId);
+        const cap = getStockQty(c.productId, targetStoreId);
+        return {
+          ...c,
+          quantity: snapToValidStep(c.quantity, unitCfg, cap),
+        };
+      })
+    );
+
+    setTempMissingItems([]);
     setDesiredUnavailableIds([]);
     const dest =
       registeredStoreMap[targetStoreId] ??

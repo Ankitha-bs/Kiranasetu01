@@ -31,6 +31,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  computeDistanceKm,
   isWithinDeliveryRadius,
   sortStoresByEligibility,
   STORES,
@@ -52,11 +53,14 @@ import {
   searchNominatimPlaces,
 } from '../services/locationService';
 import {
+  candidateToNearbyGoogleShop,
   filterNearbyGoogleShops,
   getGoogleShopCategoryLabel,
+  isGeographicPlaceType,
   isGmpAuthFailed,
   isGmpQuotaError,
   isGmpQuotaExceeded,
+  overlapsRegisteredShop,
   searchGooglePlacesText,
   searchNearbyGoogleShops,
 } from '../services/googlePlacesService';
@@ -620,6 +624,7 @@ interface GoogleMapCameraControllerProps {
   fitDiscoveredTrigger: number;
   draggablePin: boolean;
   recenterTrigger: number;
+  discoveryRadiusKm?: number;
 }
 
 const GoogleMapCameraController: React.FC<GoogleMapCameraControllerProps> = ({
@@ -633,6 +638,7 @@ const GoogleMapCameraController: React.FC<GoogleMapCameraControllerProps> = ({
   fitDiscoveredTrigger,
   draggablePin,
   recenterTrigger,
+  discoveryRadiusKm,
 }) => {
   const map = useMap();
   const coreLib = useMapsLibrary('core');
@@ -646,16 +652,28 @@ const GoogleMapCameraController: React.FC<GoogleMapCameraControllerProps> = ({
       const target = registeredStores.find((s) => s.id === selectedStoreId);
       if (target) {
         map.panTo({ lat: target.lat, lng: target.lng });
+        const curZ = map.getZoom() ?? 14;
+        if (curZ < 15) map.setZoom(15);
       }
     } else if (selectedShopLat !== null && selectedShopLng !== null) {
       map.panTo({ lat: selectedShopLat, lng: selectedShopLng });
+      const curZ = map.getZoom() ?? 14;
+      if (curZ < 15) map.setZoom(15);
     } else if (focusLat !== null && focusLng !== null) {
       map.panTo({ lat: focusLat, lng: focusLng });
-      const currentZoom = map.getZoom() ?? 14;
-      const targetZoom = draggablePin
-        ? Math.min(Math.max(currentZoom, 14), 15)
-        : 14;
-      if (currentZoom !== targetZoom) {
+      const radiusZoom =
+        discoveryRadiusKm === 1.5
+          ? 15
+          : discoveryRadiusKm === 5
+            ? 13
+            : 14;
+      const targetZoom =
+        typeof discoveryRadiusKm === 'number'
+          ? radiusZoom
+          : draggablePin
+            ? Math.min(Math.max(map.getZoom() ?? 14, 14), 15)
+            : 14;
+      if (map.getZoom() !== targetZoom) {
         map.setZoom(targetZoom);
       }
     }
@@ -669,10 +687,13 @@ const GoogleMapCameraController: React.FC<GoogleMapCameraControllerProps> = ({
     focusLng,
     draggablePin,
     recenterTrigger,
+    discoveryRadiusKm,
   ]);
 
   const discoveredShopsRef = useRef<NearbyGoogleShop[]>(discoveredShops);
   discoveredShopsRef.current = discoveredShops;
+  const discoveryRadiusRef = useRef<number | undefined>(discoveryRadiusKm);
+  discoveryRadiusRef.current = discoveryRadiusKm;
 
   useEffect(() => {
     if (
@@ -699,9 +720,12 @@ const GoogleMapCameraController: React.FC<GoogleMapCameraControllerProps> = ({
 
     map.fitBounds(bounds, { top: 44, right: 44, bottom: 44, left: 44 });
     const listener = google.maps.event.addListenerOnce(map, 'idle', () => {
+      const curRadius = discoveryRadiusRef.current;
+      const maxZoomForRadius =
+        curRadius === 1.5 ? 15 : curRadius === 5 ? 13 : 14;
       const z = map.getZoom();
-      if (typeof z === 'number' && z > 15) {
-        map.setZoom(15);
+      if (typeof z === 'number' && z > maxZoomForRadius) {
+        map.setZoom(maxZoomForRadius);
       }
     });
     return () => {
@@ -925,6 +949,7 @@ export const KiranaGoogleMap: React.FC<KiranaGoogleMapProps> = ({
           fitDiscoveredTrigger={fitDiscoveredTrigger}
           draggablePin={draggablePin}
           recenterTrigger={recenterTrigger}
+          discoveryRadiusKm={discoveryRadiusKm}
         />
 
         {/* Customer Location / Movable Delivery Pin */}
@@ -941,6 +966,22 @@ export const KiranaGoogleMap: React.FC<KiranaGoogleMapProps> = ({
           />
         )}
 
+        {/* Active Radius Circle around Current Location or Explored Area (1.5 / 3 / 5 km) */}
+        {focusLocation &&
+          typeof discoveryRadiusKm === 'number' &&
+          discoveryRadiusKm > 0 &&
+          (hasConfirmedLocation || Boolean(exploredArea)) && (
+            <GoogleMapCircle
+              centerLat={focusLocation.lat}
+              centerLng={focusLocation.lng}
+              radiusMeters={discoveryRadiusKm * 1000}
+              strokeColor="#0F766E"
+              fillColor="#0F766E"
+              fillOpacity={0.05}
+              strokeWeight={1.5}
+            />
+          )}
+
         {/* Selected Registered Shop Delivery Radius Circle */}
         {selectedStoreObj && (
           <GoogleMapCircle
@@ -956,36 +997,23 @@ export const KiranaGoogleMap: React.FC<KiranaGoogleMapProps> = ({
           />
         )}
 
-        {/* Explored Area Search Pin & Discovery Radius Circle */}
+        {/* Explored Area Search Pin */}
         {exploredArea && (
-          <>
-            <AdvancedMarker
-              position={{
-                lat: exploredArea.location.lat,
-                lng: exploredArea.location.lng,
-              }}
-              anchorPoint={AdvancedMarkerAnchorPoint.BOTTOM}
-              zIndex={430}
-            >
-              <div className="flex flex-col items-center pointer-events-none select-none">
-                <div className="mb-1 rounded-full bg-[#0F766E] px-2.5 py-0.5 text-[10px] font-semibold text-white whitespace-nowrap shadow-md">
-                  {exploredArea.label}
-                </div>
-                <div className="h-3.5 w-3.5 rounded-full border-2 border-white bg-[#0F766E] shadow-md" />
+          <AdvancedMarker
+            position={{
+              lat: exploredArea.location.lat,
+              lng: exploredArea.location.lng,
+            }}
+            anchorPoint={AdvancedMarkerAnchorPoint.BOTTOM}
+            zIndex={430}
+          >
+            <div className="flex flex-col items-center pointer-events-none select-none">
+              <div className="mb-1 rounded-full bg-[#0F766E] px-2.5 py-0.5 text-[10px] font-semibold text-white whitespace-nowrap shadow-md">
+                {exploredArea.label}
               </div>
-            </AdvancedMarker>
-            {typeof discoveryRadiusKm === 'number' && discoveryRadiusKm > 0 && (
-              <GoogleMapCircle
-                centerLat={exploredArea.location.lat}
-                centerLng={exploredArea.location.lng}
-                radiusMeters={discoveryRadiusKm * 1000}
-                strokeColor="#0F766E"
-                fillColor="#0F766E"
-                fillOpacity={0.05}
-                strokeWeight={1.25}
-              />
-            )}
-          </>
+              <div className="h-3.5 w-3.5 rounded-full border-2 border-white bg-[#0F766E] shadow-md" />
+            </div>
+          </AdvancedMarker>
         )}
 
         {/* Discovered Google Places Nearby Shops (Separate Visual Style from Registered Shops) */}
@@ -1063,6 +1091,17 @@ export const KiranaGoogleMap: React.FC<KiranaGoogleMapProps> = ({
   );
 };
 
+interface MapSearchOption {
+  id: string;
+  kind: 'registered' | 'google_place';
+  title: string;
+  subtitle: string;
+  distanceKm?: number;
+  isShop: boolean;
+  store?: StoreInfo;
+  candidate?: PlaceSearchCandidate;
+}
+
 interface NearbyShopsMapProps {
   lang: Language;
   activeStoreId: StoreId;
@@ -1128,34 +1167,25 @@ export const NearbyShopsMap: React.FC<NearbyShopsMapProps> = ({
   const [fitDiscoveredTrigger, setFitDiscoveredTrigger] = useState(0);
   const [manualRefreshSeq, setManualRefreshSeq] = useState(0);
 
-  // Manual Area Search (Places API New on explicit submit, with Nominatim fallback)
+  // Manual Shop / Area Search State
   const [exploreQuery, setExploreQuery] = useState('');
   const [searchingArea, setSearchingArea] = useState(false);
-  const [areaCandidates, setAreaCandidates] = useState<PlaceSearchCandidate[]>([]);
+  const [areaCandidates, setAreaCandidates] = useState<MapSearchOption[]>([]);
   const [areaSearchError, setAreaSearchError] = useState<string | null>(null);
   const [exploredArea, setExploredArea] = useState<{
     label: string;
     location: UserLocation;
   } | null>(null);
+  const [searchedGoogleShop, setSearchedGoogleShop] =
+    useState<NearbyGoogleShop | null>(null);
+  const [searchedRegisteredStoreId, setSearchedRegisteredStoreId] =
+    useState<StoreId | null>(null);
 
   const areaAbortRef = useRef<AbortController | null>(null);
   const lastFetchedKeyRef = useRef<string | null>(null);
   const lastRefreshSeqRef = useRef<number>(0);
   const shopFilterRef = useRef<NearbyShopFilter>(shopFilter);
   shopFilterRef.current = shopFilter;
-
-  const kiranaGoogleShops = useMemo(
-    () => filterNearbyGoogleShops(discoveredShops, 'kirana'),
-    [discoveredShops]
-  );
-  const supermarketGoogleShops = useMemo(
-    () => filterNearbyGoogleShops(discoveredShops, 'supermarket'),
-    [discoveredShops]
-  );
-  const visibleGoogleShops = useMemo(
-    () => filterNearbyGoogleShops(discoveredShops, shopFilter),
-    [discoveredShops, shopFilter]
-  );
 
   const hasConfirmedLocation = Boolean(userLocation);
 
@@ -1164,6 +1194,71 @@ export const NearbyShopsMap: React.FC<NearbyShopsMapProps> = ({
     if (userLocation) return userLocation;
     return { lat: DEFAULT_MAP_CENTER[0], lng: DEFAULT_MAP_CENTER[1] };
   }, [exploredArea, userLocation]);
+
+  // Accurate distances from current active center (user GPS or explored area)
+  const effectiveStoreDistances = useMemo<Record<StoreId, number>>(() => {
+    if (!exploredArea && userLocation) return storeDistances;
+    const distMap: Record<StoreId, number> = {};
+    for (const store of registeredStores) {
+      distMap[store.id] = computeDistanceKm(
+        activeDiscoveryCenter.lat,
+        activeDiscoveryCenter.lng,
+        store.lat,
+        store.lng
+      );
+    }
+    return distMap;
+  }, [
+    exploredArea,
+    userLocation,
+    storeDistances,
+    registeredStores,
+    activeDiscoveryCenter.lat,
+    activeDiscoveryCenter.lng,
+  ]);
+
+  // Strictly enforce selected radius (1.5 / 3 / 5 km) for discovered shops,
+  // while keeping an explicitly searched shop visible when user searched by name.
+  const radiusScopedDiscoveredShops = useMemo(() => {
+    const withinRadius = discoveredShops.filter(
+      (s) => s.distanceKm <= discoveryRadiusKm
+    );
+    if (!searchedGoogleShop) return withinRadius;
+    return [
+      searchedGoogleShop,
+      ...withinRadius.filter((s) => s.id !== searchedGoogleShop.id),
+    ];
+  }, [discoveredShops, discoveryRadiusKm, searchedGoogleShop]);
+
+  const kiranaGoogleShops = useMemo(
+    () => filterNearbyGoogleShops(radiusScopedDiscoveredShops, 'kirana'),
+    [radiusScopedDiscoveredShops]
+  );
+  const supermarketGoogleShops = useMemo(
+    () => filterNearbyGoogleShops(radiusScopedDiscoveredShops, 'supermarket'),
+    [radiusScopedDiscoveredShops]
+  );
+  const visibleGoogleShops = useMemo(
+    () => filterNearbyGoogleShops(radiusScopedDiscoveredShops, shopFilter),
+    [radiusScopedDiscoveredShops, shopFilter]
+  );
+
+  // Strictly enforce selected radius (1.5 / 3 / 5 km) for KiranaSetu registered shops too,
+  // unless that specific registered shop was explicitly searched in the search bar.
+  const visibleRegisteredStores = useMemo(() => {
+    return registeredStores.filter((store) => {
+      if (searchedRegisteredStoreId && store.id === searchedRegisteredStoreId) {
+        return true;
+      }
+      const dist = effectiveStoreDistances[store.id] ?? store.distanceKm;
+      return dist <= discoveryRadiusKm;
+    });
+  }, [
+    registeredStores,
+    effectiveStoreDistances,
+    discoveryRadiusKm,
+    searchedRegisteredStoreId,
+  ]);
 
   const centerLatKey = activeDiscoveryCenter.lat.toFixed(4);
   const centerLngKey = activeDiscoveryCenter.lng.toFixed(4);
@@ -1183,7 +1278,7 @@ export const NearbyShopsMap: React.FC<NearbyShopsMapProps> = ({
     return lang === 'kn' ? 'ಶಿವಮೊಗ್ಗ ಕೇಂದ್ರ' : 'Shivamogga Center';
   }, [exploredArea, activeSavedAddress, userLocation, lang]);
 
-  // Clear explored area whenever customer updates their confirmed GPS or saved delivery location
+  // Clear explored area / searched overrides whenever customer updates their confirmed GPS or saved delivery location
   const prevUserLocKeyRef = useRef<string | null>(
     userLocation
       ? `${userLocation.lat.toFixed(5)},${userLocation.lng.toFixed(5)}`
@@ -1195,11 +1290,33 @@ export const NearbyShopsMap: React.FC<NearbyShopsMapProps> = ({
       : null;
     if (nextKey && nextKey !== prevUserLocKeyRef.current) {
       setExploredArea(null);
+      setSearchedGoogleShop(null);
+      setSearchedRegisteredStoreId(null);
       setSelectedGoogleShopId(null);
+      setSelectedMarkerId(null);
       setRecenterTrigger((t) => t + 1);
     }
     prevUserLocKeyRef.current = nextKey;
   }, [userLocation?.lat, userLocation?.lng]);
+
+  // Keep selected markers valid when radius filter tightens (e.g. 5 km -> 1.5 km)
+  useEffect(() => {
+    if (
+      selectedMarkerId &&
+      !visibleRegisteredStores.some((s) => s.id === selectedMarkerId)
+    ) {
+      setSelectedMarkerId(null);
+    }
+  }, [selectedMarkerId, visibleRegisteredStores]);
+
+  useEffect(() => {
+    if (
+      selectedGoogleShopId &&
+      !visibleGoogleShops.some((s) => s.id === selectedGoogleShopId)
+    ) {
+      setSelectedGoogleShopId(null);
+    }
+  }, [selectedGoogleShopId, visibleGoogleShops]);
 
   const registeredStoresRef = useRef(registeredStores);
   registeredStoresRef.current = registeredStores;
@@ -1315,6 +1432,91 @@ export const NearbyShopsMap: React.FC<NearbyShopsMapProps> = ({
     };
   }, []);
 
+  const handleSelectMapSearchOption = (option: MapSearchOption) => {
+    setAreaCandidates([]);
+    setAreaSearchError(null);
+    setExploreQuery(option.title);
+
+    if (option.kind === 'registered' && option.store) {
+      setExploredArea(null);
+      setSearchedGoogleShop(null);
+      setSearchedRegisteredStoreId(option.store.id);
+      setSelectedGoogleShopId(null);
+      setSelectedMarkerId(option.store.id);
+      setRecenterTrigger((t) => t + 1);
+      return;
+    }
+
+    const cand = option.candidate;
+    if (!cand) return;
+
+    const isAreaOnly =
+      cand.source !== 'google_places' ||
+      isGeographicPlaceType(cand.primaryType, cand.types);
+    if (!isAreaOnly) {
+      const matchingRegistered = registeredStores.find((reg) =>
+        overlapsRegisteredShop(cand.lat, cand.lng, cand.shortTitle, [reg])
+      );
+      if (matchingRegistered) {
+        setExploredArea(null);
+        setSearchedGoogleShop(null);
+        setSearchedRegisteredStoreId(matchingRegistered.id);
+        setSelectedGoogleShopId(null);
+        setSelectedMarkerId(matchingRegistered.id);
+        setRecenterTrigger((t) => t + 1);
+        return;
+      }
+
+      const distOrigin = userLocation ?? activeDiscoveryCenter;
+      const mappedShop =
+        candidateToNearbyGoogleShop(cand, distOrigin.lat, distOrigin.lng) ??
+        ({
+          id:
+            cand.placeId ||
+            `search:${cand.lat.toFixed(5)},${cand.lng.toFixed(5)}`,
+          name: cand.shortTitle,
+          category: 'grocery_store',
+          primaryType: cand.primaryType ?? 'grocery_store',
+          primaryTypeDisplayName:
+            cand.primaryTypeDisplayName ?? 'Grocery Store',
+          lat: cand.lat,
+          lng: cand.lng,
+          distanceKm: computeDistanceKm(
+            distOrigin.lat,
+            distOrigin.lng,
+            cand.lat,
+            cand.lng
+          ),
+          formattedAddress: cand.displayName || null,
+          rating: cand.rating ?? null,
+          userRatingCount: cand.userRatingCount ?? null,
+          googleMapsURI: cand.googleMapsURI ?? null,
+          source: cand.source === 'google_places' ? 'google_places' : 'osm',
+        } satisfies NearbyGoogleShop);
+
+      setExploredArea(null);
+      setSearchedRegisteredStoreId(null);
+      setSearchedGoogleShop(mappedShop);
+      setShowGoogleShops(true);
+      setShopFilter('all');
+      setSelectedMarkerId(null);
+      setSelectedGoogleShopId(mappedShop.id);
+      setRecenterTrigger((t) => t + 1);
+      return;
+    }
+
+    setSearchedGoogleShop(null);
+    setSearchedRegisteredStoreId(null);
+    setSelectedMarkerId(null);
+    setSelectedGoogleShopId(null);
+    setExploredArea({
+      label: cand.shortTitle,
+      location: { lat: cand.lat, lng: cand.lng },
+    });
+    setShowGoogleShops(true);
+    setRecenterTrigger((t) => t + 1);
+  };
+
   const handleExploreAreaSearch = async (e: React.FormEvent) => {
     e.preventDefault();
     const q = exploreQuery.trim();
@@ -1330,6 +1532,28 @@ export const NearbyShopsMap: React.FC<NearbyShopsMapProps> = ({
     setAreaSearchError(null);
     setAreaCandidates([]);
 
+    const normQuery = q.toLowerCase();
+    const distOrigin = userLocation ?? activeDiscoveryCenter;
+    const matchedRegistered: MapSearchOption[] = registeredStores
+      .filter((store) => {
+        const hay = `${store.nameEn} ${store.nameKn} ${store.areaEn} ${store.addressEn} ${store.specialtyEn}`.toLowerCase();
+        return hay.includes(normQuery);
+      })
+      .map((store) => ({
+        id: `reg:${store.id}`,
+        kind: 'registered' as const,
+        title: lang === 'kn' ? store.nameKn : store.nameEn,
+        subtitle: lang === 'kn' ? store.addressKn : store.addressEn,
+        distanceKm: computeDistanceKm(
+          distOrigin.lat,
+          distOrigin.lng,
+          store.lat,
+          store.lng
+        ),
+        isShop: true,
+        store,
+      }));
+
     try {
       let results: PlaceSearchCandidate[] = [];
       if (placesLib) {
@@ -1337,7 +1561,8 @@ export const NearbyShopsMap: React.FC<NearbyShopsMapProps> = ({
           results = await searchGooglePlacesText(
             placesLib,
             q,
-            activeDiscoveryCenter
+            activeDiscoveryCenter,
+            { shopMode: true }
           );
         } catch {
           // Graceful fallback to Nominatim if Places text search is unavailable/quota-limited
@@ -1348,35 +1573,67 @@ export const NearbyShopsMap: React.FC<NearbyShopsMapProps> = ({
       }
 
       if (controller.signal.aborted) return;
-      if (results.length === 0) {
+
+      const googleOptions: MapSearchOption[] = results
+        .filter(
+          (cand) =>
+            !matchedRegistered.some(
+              (m) =>
+                m.store &&
+                overlapsRegisteredShop(cand.lat, cand.lng, cand.shortTitle, [
+                  m.store,
+                ])
+            )
+        )
+        .map((cand, idx) => ({
+          id: cand.placeId || `gp:${cand.lat}-${cand.lng}-${idx}`,
+          kind: 'google_place' as const,
+          title: cand.shortTitle,
+          subtitle: cand.subtitle,
+          distanceKm: computeDistanceKm(
+            distOrigin.lat,
+            distOrigin.lng,
+            cand.lat,
+            cand.lng
+          ),
+          isShop:
+            cand.source === 'google_places' &&
+            !isGeographicPlaceType(cand.primaryType, cand.types),
+          candidate: cand,
+        }));
+
+      const combined = [...matchedRegistered, ...googleOptions];
+
+      if (combined.length === 0) {
         setAreaSearchError(
           lang === 'kn'
-            ? `"${q}" ಗೆ ಯಾವುದೇ ಸ್ಥಳ ಕಂಡುಬಂದಿಲ್ಲ. ಉದಾ: "Gandhi Bazaar, Shivamogga" ಪ್ರಯತ್ನಿಸಿ.`
-            : `No matching area found for "${q}". Try adding the city (e.g., "Gandhi Bazaar, Shivamogga").`
+            ? `"${q}" ಗೆ ಯಾವುದೇ ಅಂಗಡಿ ಅಥವಾ ಸ್ಥಳ ಕಂಡುಬಂದಿಲ್ಲ.`
+            : `No matching grocery shop or area found for "${q}". Try adding the area/city (e.g., "Sri Lakshmi Kirana, Shivamogga").`
         );
         return;
       }
-      if (results.length === 1) {
-        const first = results[0];
-        setSelectedMarkerId(null);
-        setSelectedGoogleShopId(null);
-        setExploredArea({
-          label: first.shortTitle,
-          location: { lat: first.lat, lng: first.lng },
-        });
-        setShowGoogleShops(true);
-        setRecenterTrigger((t) => t + 1);
+
+      if (combined.length === 1) {
+        handleSelectMapSearchOption(combined[0]);
       } else {
-        setAreaCandidates(results);
+        setAreaCandidates(combined);
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (matchedRegistered.length > 0) {
+        if (matchedRegistered.length === 1) {
+          handleSelectMapSearchOption(matchedRegistered[0]);
+        } else {
+          setAreaCandidates(matchedRegistered);
+        }
+        return;
+      }
       setAreaSearchError(
         err instanceof Error && err.message
           ? err.message
           : lang === 'kn'
-            ? 'ಪ್ರದೇಶ ಹುಡುಕಾಟ ತಾತ್ಕಾಲಿಕವಾಗಿ ಲಭ್ಯವಿಲ್ಲ.'
-            : 'Area search is temporarily unavailable.'
+            ? 'ಹುಡುಕಾಟ ತಾತ್ಕಾಲಿಕವಾಗಿ ಲಭ್ಯವಿಲ್ಲ.'
+            : 'Search is temporarily unavailable.'
       );
     } finally {
       if (areaAbortRef.current === controller) {
@@ -1385,51 +1642,63 @@ export const NearbyShopsMap: React.FC<NearbyShopsMapProps> = ({
     }
   };
 
-  const handleChooseExploreArea = (cand: PlaceSearchCandidate) => {
-    setSelectedMarkerId(null);
-    setSelectedGoogleShopId(null);
-    setExploredArea({
-      label: cand.shortTitle,
-      location: { lat: cand.lat, lng: cand.lng },
-    });
-    setAreaCandidates([]);
-    setAreaSearchError(null);
-    setExploreQuery(cand.shortTitle);
-    setShowGoogleShops(true);
-    setRecenterTrigger((t) => t + 1);
-  };
-
   const handleResetExploredArea = () => {
     setExploredArea(null);
+    setSearchedGoogleShop(null);
+    setSearchedRegisteredStoreId(null);
     setExploreQuery('');
     setAreaCandidates([]);
     setAreaSearchError(null);
     setSelectedGoogleShopId(null);
+    setSelectedMarkerId(null);
     setRecenterTrigger((t) => t + 1);
   };
 
   const sortedStores = useMemo(
     () =>
       sortStoresByEligibility(
-        registeredStores,
-        storeDistances,
+        visibleRegisteredStores,
+        effectiveStoreDistances,
         storeDeliveryRadii,
-        hasConfirmedLocation
+        hasConfirmedLocation || Boolean(exploredArea)
       ),
-    [registeredStores, hasConfirmedLocation, storeDistances, storeDeliveryRadii]
+    [
+      visibleRegisteredStores,
+      hasConfirmedLocation,
+      exploredArea,
+      effectiveStoreDistances,
+      storeDeliveryRadii,
+    ]
   );
+
+  const allNearestRegisteredStore = useMemo(() => {
+    let best: { store: StoreInfo; distKm: number } | null = null;
+    for (const store of registeredStores) {
+      const distKm = effectiveStoreDistances[store.id] ?? store.distanceKm;
+      if (!best || distKm < best.distKm) {
+        best = { store, distKm };
+      }
+    }
+    return best;
+  }, [registeredStores, effectiveStoreDistances]);
 
   const eligibleShopCount = useMemo(() => {
     if (!hasConfirmedLocation) return 0;
-    return registeredStores.filter((s) =>
+    return visibleRegisteredStores.filter((s) =>
       isWithinDeliveryRadius(
-        storeDistances[s.id] ?? s.distanceKm,
+        effectiveStoreDistances[s.id] ?? s.distanceKm,
         storeDeliveryRadii[s.id] ?? s.defaultDeliveryRadiusKm
       )
     ).length;
-  }, [registeredStores, hasConfirmedLocation, storeDistances, storeDeliveryRadii]);
+  }, [
+    visibleRegisteredStores,
+    hasConfirmedLocation,
+    effectiveStoreDistances,
+    storeDeliveryRadii,
+  ]);
 
-  const nearestStore = sortedStores[0] ?? registeredStores[0] ?? STORES[0];
+  const nearestStore =
+    sortedStores[0] ?? allNearestRegisteredStore?.store ?? registeredStores[0] ?? STORES[0];
 
   return (
     <section
@@ -1450,20 +1719,20 @@ export const NearbyShopsMap: React.FC<NearbyShopsMapProps> = ({
             </div>
             <p className="mt-0.5 text-xs text-[#5F645E]">
               {hasConfirmedLocation
-                ? eligibleShopCount > 0
+                ? visibleRegisteredStores.length > 0 && eligibleShopCount > 0
                   ? lang === 'kn'
-                    ? `${eligibleShopCount}/${registeredStores.length} ನೋಂದಾಯಿತ ಅಂಗಡಿಗಳಿಂದ ವಿತರಣೆ ಲಭ್ಯ • ಅತಿ ಹತ್ತಿರ: ${nearestStore.nameKn} (${storeDistances[nearestStore.id]} km)${
+                    ? `${discoveryRadiusKm} km ವ್ಯಾಪ್ತಿಯಲ್ಲಿ ${eligibleShopCount}/${visibleRegisteredStores.length} ನೋಂದಾಯಿತ ಅಂಗಡಿಗಳಿಂದ ವಿತರಣೆ ಲಭ್ಯ • ಅತಿ ಹತ್ತಿರ: ${nearestStore.nameKn} (${effectiveStoreDistances[nearestStore.id] ?? nearestStore.distanceKm} km)${
                         activeSavedAddress ? ` • ${activeSavedAddress.label}` : ''
                       }`
-                    : `${eligibleShopCount} of ${registeredStores.length} registered shops deliver here • Nearest eligible: ${nearestStore.nameEn} (${storeDistances[nearestStore.id]} km)${
+                    : `${eligibleShopCount} of ${visibleRegisteredStores.length} registered shop${visibleRegisteredStores.length === 1 ? '' : 's'} within ${discoveryRadiusKm} km deliver here • Nearest: ${nearestStore.nameEn} (${effectiveStoreDistances[nearestStore.id] ?? nearestStore.distanceKm} km)${
                         activeSavedAddress ? ` • ${activeSavedAddress.label}` : ''
-                      } — plus nearby Google Places grocery discovery.`
+                      }`
                   : lang === 'kn'
-                    ? `ವಿತರಣಾ ವ್ಯಾಪ್ತಿಯ ಹೊರಗೆ (${nearestStore.nameKn}: ${storeDistances[nearestStore.id]} km) • ಎಲ್ಲಾ ನೋಂದಾಯಿತ ಅಂಗಡಿಗಳಲ್ಲಿ ಸ್ವಯಂ ಪಿಕಪ್ ಲಭ್ಯವಿದೆ.`
-                    : `Outside registered delivery zones (nearest: ${nearestStore.nameEn} at ${storeDistances[nearestStore.id]} km) • Self Pickup available at all registered shops.`
+                    ? `${discoveryRadiusKm} km ವ್ಯಾಪ್ತಿಯಲ್ಲಿ ವಿತರಣಾ ವ್ಯಾಪ್ತಿಯೊಳಗಿನ ನೋಂದಾಯಿತ ಅಂಗಡಿಗಳಿಲ್ಲ (ಅತಿ ಹತ್ತಿರ: ${nearestStore.nameKn} — ${effectiveStoreDistances[nearestStore.id] ?? nearestStore.distanceKm} km).`
+                    : `No registered shops delivering within ${discoveryRadiusKm} km (nearest: ${nearestStore.nameEn} at ${effectiveStoreDistances[nearestStore.id] ?? nearestStore.distanceKm} km) • Try 3 km / 5 km or search a shop by name.`
                 : lang === 'kn'
-                  ? 'ನಿಖರ ದೂರ ಮತ್ತು ವಿತರಣಾ ಲಭ್ಯತೆ ಪರಿಶೀಲಿಸಲು ನಿಮ್ಮ ಸ್ಥಳವನ್ನು ಗುರುತಿಸಿ, ಅಥವಾ ಯಾವುದೇ ಪ್ರದೇಶದ ಸುತ್ತ ದಿನಸಿ ಅಂಗಡಿಗಳನ್ನು ಹುಡುಕಿ.'
-                  : 'Detect your current location for delivery availability, or explore nearby grocery, convenience, and supermarket shops on Google Maps.'}
+                  ? 'ನಿಖರ ದೂರ ಮತ್ತು ವಿತರಣಾ ಲಭ್ಯತೆ ಪರಿಶೀಲಿಸಲು ನಿಮ್ಮ ಸ್ಥಳವನ್ನು ಗುರುತಿಸಿ, ಅಥವಾ ಯಾವುದೇ ಅಂಗಡಿ / ಪ್ರದೇಶವನ್ನು ಹುಡುಕಿ.'
+                  : 'Detect your current location for nearby shops within 1.5 / 3 / 5 km, or search any particular grocery shop on the map.'}
             </p>
           </div>
 
@@ -1489,7 +1758,13 @@ export const NearbyShopsMap: React.FC<NearbyShopsMapProps> = ({
               type="button"
               onClick={() => {
                 setExploredArea(null);
+                setSearchedGoogleShop(null);
+                setSearchedRegisteredStoreId(null);
+                setExploreQuery('');
+                setAreaCandidates([]);
+                setAreaSearchError(null);
                 setSelectedGoogleShopId(null);
+                setSelectedMarkerId(null);
                 setRecenterTrigger((t) => t + 1);
                 onRequestLocation();
               }}
@@ -1514,10 +1789,10 @@ export const NearbyShopsMap: React.FC<NearbyShopsMapProps> = ({
           </div>
         </div>
 
-        {/* Google Places Nearby Discovery & Area Explore Toolbar */}
+        {/* Google Places Nearby Discovery & Area/Shop Search Toolbar */}
         <div className="border-b border-[#ECE7DC] bg-[#FCFBF7] px-4 py-3 space-y-2.5">
           <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
-            {/* Search Around Any Area (e.g. Gandhi Bazaar, Shivamogga) */}
+            {/* Search a Particular Shop or Area */}
             <form
               onSubmit={handleExploreAreaSearch}
               className="relative flex-1 max-w-xl"
@@ -1535,21 +1810,17 @@ export const NearbyShopsMap: React.FC<NearbyShopsMapProps> = ({
                 }}
                 placeholder={
                   lang === 'kn'
-                    ? 'ಪ್ರದೇಶದ ಸುತ್ತ ದಿನಸಿ ಅಂಗಡಿಗಳನ್ನು ಹುಡುಕಿ (ಉದಾ: Gandhi Bazaar, Shivamogga)'
-                    : 'Explore nearby grocery shops around any area (e.g., Gandhi Bazaar, Shivamogga)'
+                    ? 'ನಿರ್ದಿಷ್ಟ ಅಂಗಡಿ ಅಥವಾ ಪ್ರದೇಶ ಹುಡುಕಿ (ಉದಾ: Malgudi Angadi, Gandhi Bazaar)'
+                    : 'Search a particular grocery shop or area (e.g., Malgudi Angadi or Gandhi Bazaar)'
                 }
-                aria-label="Explore nearby grocery shops around an area"
+                aria-label="Search a particular grocery shop or area"
                 className="w-full rounded-xl border border-[#E5DFD3] bg-white py-2 pl-9 pr-28 text-xs text-[#1F241F] placeholder:text-[#8A8E86] focus:border-[#236B48] focus:outline-none"
               />
               {exploreQuery.length > 0 && !searchingArea && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setExploreQuery('');
-                    setAreaCandidates([]);
-                    setAreaSearchError(null);
-                  }}
-                  aria-label="Clear area search"
+                  onClick={handleResetExploredArea}
+                  aria-label="Clear search"
                   className="absolute right-[78px] top-1/2 -translate-y-1/2 rounded-md p-1 text-[#7A7E77] hover:bg-[#ECE7DC]/70 hover:text-[#1F241F] cursor-pointer"
                 >
                   <X className="h-3.5 w-3.5" />
@@ -1563,9 +1834,9 @@ export const NearbyShopsMap: React.FC<NearbyShopsMapProps> = ({
                 {searchingArea ? (
                   <Loader2 className="h-3 w-3 animate-spin" />
                 ) : (
-                  <Compass className="h-3 w-3" />
+                  <Search className="h-3 w-3" />
                 )}
-                <span>{lang === 'kn' ? 'ಅನ್ವೇಷಿಸಿ' : 'Explore'}</span>
+                <span>{lang === 'kn' ? 'ಹುಡುಕಿ' : 'Search'}</span>
               </button>
             </form>
 
@@ -1593,8 +1864,8 @@ export const NearbyShopsMap: React.FC<NearbyShopsMapProps> = ({
                   }`}
                 >
                   {lang === 'kn'
-                    ? `ಎಲ್ಲಾ (${discoveredShops.length})`
-                    : `All (${discoveredShops.length})`}
+                    ? `ಎಲ್ಲಾ (${radiusScopedDiscoveredShops.length})`
+                    : `All (${radiusScopedDiscoveredShops.length})`}
                 </button>
                 <button
                   type="button"
@@ -1647,7 +1918,12 @@ export const NearbyShopsMap: React.FC<NearbyShopsMapProps> = ({
                   <button
                     key={r}
                     type="button"
-                    onClick={() => setDiscoveryRadiusKm(r)}
+                    onClick={() => {
+                      setDiscoveryRadiusKm(r);
+                      setSearchedGoogleShop(null);
+                      setSearchedRegisteredStoreId(null);
+                      setRecenterTrigger((t) => t + 1);
+                    }}
                     className={`rounded-md px-2 py-1 transition-colors tabular-nums cursor-pointer ${
                       discoveryRadiusKm === r
                         ? 'bg-[#0F766E] text-white'
@@ -1715,9 +1991,9 @@ export const NearbyShopsMap: React.FC<NearbyShopsMapProps> = ({
                 <Compass className="h-3.5 w-3.5 text-[#0F766E]" />
                 {lang === 'kn'
                   ? `ಹುಡುಕಾಟ ಕೇಂದ್ರ: ${activeCenterLabel} (${discoveryRadiusKm} km)`
-                  : `Discovering within ${discoveryRadiusKm} km of ${activeCenterLabel}`}
+                  : `Showing shops within ${discoveryRadiusKm} km of ${activeCenterLabel}`}
               </span>
-              {exploredArea && (
+              {(exploredArea || searchedGoogleShop || searchedRegisteredStoreId) && (
                 <button
                   type="button"
                   onClick={handleResetExploredArea}
@@ -1731,7 +2007,7 @@ export const NearbyShopsMap: React.FC<NearbyShopsMapProps> = ({
                         : 'Back to My Location'
                       : lang === 'kn'
                         ? 'ಮರುಹೊಂದಿಸಿ'
-                        : 'Reset Area'}
+                        : 'Reset Search'}
                   </span>
                 </button>
               )}
@@ -1751,22 +2027,22 @@ export const NearbyShopsMap: React.FC<NearbyShopsMapProps> = ({
                 {visibleGoogleShops.length > 0
                   ? lang === 'kn'
                     ? `${visibleGoogleShops.length} ಹತ್ತಿರದ Google Places ಅಂಗಡಿಗಳು ಕಂಡುಬಂದಿವೆ (ವಿವರಗಳಿಗೆ ಪಿನ್ ಒತ್ತಿ)`
-                    : `Found ${visibleGoogleShops.length} nearby Google Places shop${visibleGoogleShops.length === 1 ? '' : 's'} (tap any pin for details)`
+                    : `Found ${visibleGoogleShops.length} grocery shop${visibleGoogleShops.length === 1 ? '' : 's'} within ${discoveryRadiusKm} km (tap any pin)`
                   : lang === 'kn'
                     ? `${discoveryRadiusKm} km ವ್ಯಾಪ್ತಿಯಲ್ಲಿ ಈ ವರ್ಗದ ಅಂಗಡಿಗಳು ಕಂಡುಬಂದಿಲ್ಲ`
-                    : `No matching stores found within ${discoveryRadiusKm} km — try 5 km or switch filter`}
+                    : `No matching stores found within ${discoveryRadiusKm} km — try 3 km or 5 km`}
               </span>
             ) : null}
           </div>
 
-          {/* Area Search Candidates Dropdown */}
+          {/* Search Candidates Dropdown (Registered Shops, Google Shops, or Areas) */}
           {areaCandidates.length > 0 && (
             <div className="overflow-hidden rounded-xl border border-[#BFE3DC] bg-white">
               <div className="flex items-center justify-between border-b border-[#E6F4F1] bg-[#F2FAF8] px-3 py-1.5 text-[11px] font-semibold text-[#0F766E]">
                 <span>
                   {lang === 'kn'
-                    ? 'ಅನ್ವೇಷಿಸಲು ಪ್ರದೇಶವನ್ನು ಆಯ್ಕೆಮಾಡಿ'
-                    : 'Select an area to discover nearby shops'}
+                    ? 'ಅಂಗಡಿ ಅಥವಾ ಪ್ರದೇಶವನ್ನು ಆಯ್ಕೆಮಾಡಿ'
+                    : 'Select a matching shop or area'}
                 </span>
                 <button
                   type="button"
@@ -1776,22 +2052,50 @@ export const NearbyShopsMap: React.FC<NearbyShopsMapProps> = ({
                   {lang === 'kn' ? 'ಮುಚ್ಚಿ' : 'Close'}
                 </button>
               </div>
-              <ul className="divide-y divide-[#F1F5F9] max-h-40 overflow-y-auto soft-scroll">
-                {areaCandidates.map((cand, idx) => (
-                  <li key={`${cand.lat}-${cand.lng}-${idx}`}>
+              <ul className="divide-y divide-[#F1F5F9] max-h-48 overflow-y-auto soft-scroll">
+                {areaCandidates.map((opt) => (
+                  <li key={opt.id}>
                     <button
                       type="button"
-                      onClick={() => handleChooseExploreArea(cand)}
+                      onClick={() => handleSelectMapSearchOption(opt)}
                       className="flex w-full items-start gap-2 px-3 py-2 text-left text-xs hover:bg-[#F2FAF8] cursor-pointer"
                     >
-                      <MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#0F766E]" />
+                      {opt.kind === 'registered' ? (
+                        <Store className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#236B48]" />
+                      ) : (
+                        <MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#0F766E]" />
+                      )}
                       <div className="min-w-0 flex-1">
-                        <p className="font-semibold text-[#1F241F]">
-                          {cand.shortTitle}
-                        </p>
-                        {cand.subtitle && (
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="font-semibold text-[#1F241F] truncate">
+                            {opt.title}
+                          </p>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[9.5px] font-semibold ${
+                                opt.kind === 'registered'
+                                  ? 'bg-[#EAF5EE] text-[#1E5C3E]'
+                                  : opt.isShop
+                                    ? 'bg-[#E6F4F1] text-[#0F766E]'
+                                    : 'bg-[#F1F5F9] text-[#475569]'
+                              }`}
+                            >
+                              {opt.kind === 'registered'
+                                ? 'KiranaSetu'
+                                : opt.isShop
+                                  ? 'Grocery Shop'
+                                  : 'Area'}
+                            </span>
+                            {typeof opt.distanceKm === 'number' && (
+                              <span className="text-[10.5px] font-medium text-[#5F645E] tabular-nums">
+                                {opt.distanceKm} km
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        {opt.subtitle && (
                           <p className="text-[11px] text-[#5F645E] line-clamp-1">
-                            {cand.subtitle}
+                            {opt.subtitle}
                           </p>
                         )}
                       </div>
@@ -1856,7 +2160,10 @@ export const NearbyShopsMap: React.FC<NearbyShopsMapProps> = ({
           onPinMove={(moved) => onOpenLocationPicker(moved)}
           onRecenterGps={() => {
             setExploredArea(null);
+            setSearchedGoogleShop(null);
+            setSearchedRegisteredStoreId(null);
             setSelectedGoogleShopId(null);
+            setSelectedMarkerId(null);
             setRecenterTrigger((t) => t + 1);
             onRequestLocation();
           }}
@@ -1864,7 +2171,7 @@ export const NearbyShopsMap: React.FC<NearbyShopsMapProps> = ({
           recenterTrigger={recenterTrigger}
           selectedStoreId={selectedMarkerId}
           onSelectStoreId={setSelectedMarkerId}
-          storeDistances={storeDistances}
+          storeDistances={effectiveStoreDistances}
           storeDeliveryRadii={storeDeliveryRadii}
           shopOwnerships={shopOwnerships}
           liveNow={liveNow}
@@ -1877,7 +2184,7 @@ export const NearbyShopsMap: React.FC<NearbyShopsMapProps> = ({
           onSelectGoogleShopId={setSelectedGoogleShopId}
           exploredArea={exploredArea}
           discoveryRadiusKm={discoveryRadiusKm}
-          registeredStores={registeredStores}
+          registeredStores={visibleRegisteredStores}
         />
 
         {/* Map Legend + Registered KiranaSetu Shops & Separate Discovered Google Places Footer */}
@@ -1891,8 +2198,8 @@ export const NearbyShopsMap: React.FC<NearbyShopsMapProps> = ({
                 </span>
                 <span>
                   {lang === 'kn'
-                    ? `KiranaSetu ನೋಂದಾಯಿತ ಅಂಗಡಿಗಳು (${registeredStores.length})`
-                    : `KiranaSetu Registered Shops (${registeredStores.length})`}
+                    ? `KiranaSetu ಅಂಗಡಿಗಳು (${visibleRegisteredStores.length})`
+                    : `KiranaSetu Within ${discoveryRadiusKm} km (${visibleRegisteredStores.length})`}
                 </span>
               </span>
               <span className="inline-flex items-center gap-1.5 font-medium text-[#115E59]">
@@ -1919,97 +2226,104 @@ export const NearbyShopsMap: React.FC<NearbyShopsMapProps> = ({
               </span>
             </div>
             <span className="text-[11px] text-[#7A7E77]">
-              {lang === 'kn' ? 'ಶಿವಮೊಗ್ಗ, ಕರ್ನಾಟಕ' : 'Shivamogga, Karnataka'}
+              {activeCenterLabel}
             </span>
           </div>
 
-          {/* Registered KiranaSetu Shops Quick Strip */}
-          <div className="flex flex-wrap items-center gap-2">
-            {sortedStores.map((store) => {
-              const radiusKm =
-                storeDeliveryRadii[store.id] ?? store.defaultDeliveryRadiusKm;
-              const eligible = hasConfirmedLocation
-                ? isWithinDeliveryRadius(storeDistances[store.id], radiusKm)
-                : null;
-              const liveStatus = evaluateLiveShopStatus(
-                store,
-                shopOwnerships?.[store.id],
-                liveNow
-              );
-              return (
-                <button
-                  key={store.id}
-                  type="button"
-                  onClick={() => {
-                    setSelectedGoogleShopId(null);
-                    setSelectedMarkerId(store.id);
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer"
-                  style={{
-                    backgroundColor:
-                      selectedMarkerId === store.id
-                        ? store.accentHex
-                        : store.washHex,
-                    borderColor: store.borderHex,
-                    color:
-                      selectedMarkerId === store.id
-                        ? '#FFFFFF'
-                        : store.accentHex,
-                  }}
-                >
-                  <span>{store.monogram}</span>
-                  <span>{lang === 'kn' ? store.nameKn : store.nameEn}</span>
-                  <span
-                    data-testid={`map-live-status-${store.id}`}
-                    className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[9px] font-bold uppercase ${
-                      selectedMarkerId === store.id
-                        ? 'bg-white/20 text-white'
-                        : liveStatus.isOpen
-                          ? 'bg-[#236B48]/15 text-[#1D5A3C]'
-                          : 'bg-[#B84A27]/15 text-[#A23B1D]'
-                    }`}
-                  >
-                    <span
-                      className={`h-1.5 w-1.5 rounded-full ${
+          {/* Registered KiranaSetu Shops Quick Strip (strictly within selected radius, plus explicit search match) */}
+          {sortedStores.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {sortedStores.map((store) => {
+                const radiusKm =
+                  storeDeliveryRadii[store.id] ?? store.defaultDeliveryRadiusKm;
+                const distVal = effectiveStoreDistances[store.id] ?? store.distanceKm;
+                const eligible = hasConfirmedLocation
+                  ? isWithinDeliveryRadius(distVal, radiusKm)
+                  : null;
+                const liveStatus = evaluateLiveShopStatus(
+                  store,
+                  shopOwnerships?.[store.id],
+                  liveNow
+                );
+                return (
+                  <button
+                    key={store.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedGoogleShopId(null);
+                      setSelectedMarkerId(store.id);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer"
+                    style={{
+                      backgroundColor:
                         selectedMarkerId === store.id
-                          ? 'bg-white'
-                          : liveStatus.isOpen
-                            ? 'bg-[#236B48]'
-                            : 'bg-[#B84A27]'
-                      }`}
-                    />
-                    {liveStatus.isOpen ? 'OPEN' : 'CLOSED'}
-                  </span>
-                  <span className="opacity-75 tabular-nums">
-                    (
-                    {hasConfirmedLocation
-                      ? `${storeDistances[store.id]} km`
-                      : `${radiusKm} km radius`}
-                    )
-                  </span>
-                  {eligible !== null && (
+                          ? store.accentHex
+                          : store.washHex,
+                      borderColor: store.borderHex,
+                      color:
+                        selectedMarkerId === store.id
+                          ? '#FFFFFF'
+                          : store.accentHex,
+                    }}
+                  >
+                    <span>{store.monogram}</span>
+                    <span>{lang === 'kn' ? store.nameKn : store.nameEn}</span>
                     <span
-                      className={`rounded-full px-1.5 py-0.5 text-[9px] font-bold ${
+                      data-testid={`map-live-status-${store.id}`}
+                      className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[9px] font-bold uppercase ${
                         selectedMarkerId === store.id
                           ? 'bg-white/20 text-white'
-                          : eligible
-                            ? 'bg-[#236B48]/15 text-[#1E5C3E]'
-                            : 'bg-[#B84A27]/15 text-[#9E3C1D]'
+                          : liveStatus.isOpen
+                            ? 'bg-[#236B48]/15 text-[#1D5A3C]'
+                            : 'bg-[#B84A27]/15 text-[#A23B1D]'
                       }`}
                     >
-                      {eligible
-                        ? lang === 'kn'
-                          ? 'ವಿತರಣೆ'
-                          : 'Delivery'
-                        : lang === 'kn'
-                          ? 'ಪಿಕಪ್'
-                          : 'Pickup'}
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          selectedMarkerId === store.id
+                            ? 'bg-white'
+                            : liveStatus.isOpen
+                              ? 'bg-[#236B48]'
+                              : 'bg-[#B84A27]'
+                        }`}
+                      />
+                      {liveStatus.isOpen ? 'OPEN' : 'CLOSED'}
                     </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
+                    <span className="opacity-75 tabular-nums">
+                      ({distVal} km)
+                    </span>
+                    {eligible !== null && (
+                      <span
+                        className={`rounded-full px-1.5 py-0.5 text-[9px] font-bold ${
+                          selectedMarkerId === store.id
+                            ? 'bg-white/20 text-white'
+                            : eligible
+                              ? 'bg-[#236B48]/15 text-[#1E5C3E]'
+                              : 'bg-[#B84A27]/15 text-[#9E3C1D]'
+                        }`}
+                      >
+                        {eligible
+                          ? lang === 'kn'
+                            ? 'ವಿತರಣೆ'
+                            : 'Delivery'
+                          : lang === 'kn'
+                            ? 'ಪಿಕಪ್'
+                            : 'Pickup'}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <p className="text-[11px] text-[#5F645E]">
+              {allNearestRegisteredStore
+                ? lang === 'kn'
+                  ? `${discoveryRadiusKm} km ವ್ಯಾಪ್ತಿಯಲ್ಲಿ KiranaSetu ನೋಂದಾಯಿತ ಅಂಗಡಿಗಳಿಲ್ಲ (ಹತ್ತಿರ: ${allNearestRegisteredStore.store.nameKn} — ${allNearestRegisteredStore.distKm} km).`
+                  : `No KiranaSetu registered shops within ${discoveryRadiusKm} km of ${activeCenterLabel} (nearest is ${allNearestRegisteredStore.store.nameEn} at ${allNearestRegisteredStore.distKm} km — use 5 km or search by shop name above).`
+                : `No KiranaSetu registered shops within ${discoveryRadiusKm} km.`}
+            </p>
+          )}
 
           {/* Separate Nearby Google Places Shops Quick-Jump Strip */}
           {showGoogleShops && visibleGoogleShops.length > 0 && (

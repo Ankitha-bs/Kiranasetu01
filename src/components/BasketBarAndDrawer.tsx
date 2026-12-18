@@ -46,12 +46,15 @@ import {
   formatPricePerUnit,
 } from '../utils/unitMath';
 import { evaluateLiveShopStatus } from '../utils/shopHours';
+import { formatFirestoreCheckoutError } from '../firebase';
 import {
   placeTrackedOrder,
   placeUpiQrOrderWithUtr,
   revalidateShopBasketLive,
   saveCustomerAddress,
   selectDefaultCustomerAddress,
+  updateUserAccountProfile,
+  upsertCustomerProfileDoc,
 } from '../services/kiranaDb';
 import {
   buildUpiAppDeepLink,
@@ -258,9 +261,14 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
     activeSavedAddress?.formattedAddress || customerProfile.address || ''
   );
 
-  // Flipkart/Amazon-style Delivery Address Confirmation + Inline Editor
+  // Flipkart/Amazon-style Delivery Address & Contact Confirmation + Inline Editor
   const [deliveryAddressConfirmed, setDeliveryAddressConfirmed] =
     useState(false);
+  const [pickupContactConfirmed, setPickupContactConfirmed] =
+    useState(false);
+  const [pickupContactError, setPickupContactError] = useState<string | null>(
+    null
+  );
   const [isEditingAddress, setIsEditingAddress] = useState(false);
   const [addressEditorMode, setAddressEditorMode] = useState<'edit' | 'new'>(
     'edit'
@@ -310,7 +318,7 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
   }>(() => detectMobileDevice());
   const [showQrAlternative, setShowQrAlternative] = useState(false);
   const [upiLaunchStatus, setUpiLaunchStatus] = useState<
-    'idle' | 'launching' | 'opened' | 'unavailable'
+    'idle' | 'launching' | 'opened' | 'unavailable' | 'cancelled'
   >('idle');
   const [upiLaunchNotice, setUpiLaunchNotice] = useState<string | null>(null);
   const [copiedMerchantUpi, setCopiedMerchantUpi] = useState(false);
@@ -326,6 +334,7 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const upiLaunchCancelRef = useRef<(() => void) | null>(null);
   const lastConfirmedSavedIdRef = useRef<string | null>(null);
+  const submitInFlightRef = useRef<boolean>(false);
 
   useEffect(() => {
     const syncDevice = () => setDeviceInfo(detectMobileDevice());
@@ -375,6 +384,8 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
   useEffect(() => {
     if (!isDrawerOpen) {
       setDeliveryAddressConfirmed(false);
+      setPickupContactConfirmed(false);
+      setPickupContactError(null);
       setIsEditingAddress(false);
       setAddressFormError(null);
       upiLaunchCancelRef.current?.();
@@ -499,10 +510,11 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
     const totalCount = validItems.length;
     const availableCount = includedAvailableItems.length;
 
-    const discount =
+    const rawDiscount =
       subtotal >= basketStore.discountThreshold
         ? basketStore.discountAmount
         : 0;
+    const discount = Math.min(subtotal, Math.max(0, rawDiscount));
     const remainingForDiscount = Math.max(
       0,
       Math.round((basketStore.discountThreshold - subtotal) * 100) / 100
@@ -714,8 +726,14 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
     [cartStoreId, effectiveFulfilmentMode, summary.grandTotal, cartQuantitySig]
   );
 
+  const generateAttemptToken = () =>
+    `ca_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+
   const [draftOrderRef, setDraftOrderRef] = useState<string>(() =>
     generateUniqueOrderNumber()
+  );
+  const [checkoutAttemptId, setCheckoutAttemptId] = useState<string>(() =>
+    generateAttemptToken()
   );
   const lastFingerprintRef = useRef<string>(basketFingerprint);
 
@@ -723,6 +741,7 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
     if (lastFingerprintRef.current !== basketFingerprint) {
       lastFingerprintRef.current = basketFingerprint;
       setDraftOrderRef(generateUniqueOrderNumber());
+      setCheckoutAttemptId(generateAttemptToken());
     }
   }, [basketFingerprint]);
 
@@ -947,9 +966,15 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
       };
     });
 
+  const extractValidIndianMobile = (raw: string): string | null => {
+    const digits = raw.replace(/\D/g, '');
+    const lastTen = digits.length >= 10 ? digits.slice(-10) : digits;
+    return /^[6-9]\d{9}$/.test(lastTen) ? lastTen : null;
+  };
+
   const handleCheckoutSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (submitting) return;
+    if (submitting || submitInFlightRef.current) return;
 
     if (summary.includedAvailableItems.length === 0 || summary.subtotal <= 0) {
       setFormError(
@@ -960,12 +985,14 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
       return;
     }
 
-    // Automatically exclude any unavailable items without forcing manual deletion
-    if (summary.insufficientItems.length > 0 && onRemoveUnavailableCartItems) {
-      onRemoveUnavailableCartItems(
-        summary.insufficientItems.map((i) => i.productId),
-        activeExcludedItems
+    if (summary.insufficientItems.length > 0) {
+      setStockConflictDetected(true);
+      setFormError(
+        lang === 'kn'
+          ? 'ಬುಟ್ಟಿಯಲ್ಲಿರುವ ಎಲ್ಲಾ ವಸ್ತುಗಳು ಸಾಕಷ್ಟು ಪ್ರಮಾಣದಲ್ಲಿ ಲಭ್ಯವಿದ್ದಾಗ ಮಾತ್ರ ಚೆಕ್‌ಔಟ್ ಅನುಮತಿಸಲಾಗುತ್ತದೆ. ದಯವಿಟ್ಟು ಲಭ್ಯವಿರುವ ವಸ್ತುಗಳೊಂದಿಗೆ ಮುಂದುವರಿಯಿರಿ ಕ್ಲಿಕ್ ಮಾಡಿ, ಪ್ರಮಾಣವನ್ನು ಸರಿಹೊಂದಿಸಿ ಅಥವಾ ತೆರೆದ ಅಂಗಡಿಗೆ ವರ್ಗಾಯಿಸಿ.'
+          : 'Checkout is allowed only when all basket products are available in sufficient quantities. Click "Proceed with Available Items" above, adjust quantities, or transfer your entire basket to an OPEN shop.'
       );
+      return;
     }
 
     if (fulfilmentMode === 'shop-delivery' && isOutsideDeliveryArea) {
@@ -986,17 +1013,19 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
       return;
     }
 
-    if (!customerName.trim() || !customerPhone.trim()) {
+    const cleanName = customerName.trim();
+    const validMobile = extractValidIndianMobile(customerPhone);
+    if (cleanName.length < 2 || !validMobile) {
       setFormError(
         lang === 'kn'
-          ? 'ದಯವಿಟ್ಟು ನಿಮ್ಮ ಹೆಸರು ಮತ್ತು ಫೋನ್ ಸಂಖ್ಯೆ ನಮೂದಿಸಿ.'
-          : 'Please enter your name and mobile number.'
+          ? 'ದಯವಿಟ್ಟು ನಿಮ್ಮ ಹೆಸರು ಮತ್ತು ಮಾನ್ಯವಾದ 10-ಅಂಕಿಯ ಮೊಬೈಲ್ ಸಂಖ್ಯೆಯನ್ನು ನಮೂದಿಸಿ.'
+          : 'Please enter your full name and a valid 10-digit mobile number.'
       );
       return;
     }
 
     if (effectiveFulfilmentMode === 'shop-delivery') {
-      if (!customerAddress.trim()) {
+      if (!customerAddress.trim() || customerAddress.trim().length < 5) {
         setFormError(
           lang === 'kn'
             ? 'ವಿತರಣೆಗಾಗಿ ದಯವಿಟ್ಟು ಸಂಪೂರ್ಣ ವಿಳಾಸವನ್ನು ನಮೂದಿಸಿ.'
@@ -1007,11 +1036,18 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
       if (!deliveryAddressConfirmed) {
         setFormError(
           lang === 'kn'
-            ? 'ಪಾವತಿಗೆ ಮುಂದುವರಿಯುವ ಮೊದಲು ದಯವಿಟ್ಟು "ಈ ವಿಳಾಸಕ್ಕೆ ತಲುಪಿಸಿ" ಕ್ಲಿಕ್ ಮಾಡಿ ವಿಳಾಸವನ್ನು ದೃಢೀಕರಿಸಿ.'
-            : 'Please confirm your delivery address above ("Deliver to this address") before placing your order.'
+            ? 'ಪಾವತಿಗೆ ಮುಂದುವರಿಯುವ ಮೊದಲು ದಯವಿಟ್ಟು "ಈ ವಿಳಾಸಕ್ಕೆ ತಲುಪಿಸಿ" ಕ್ಲಿಕ್ ಮಾಡಿ ವಿಳಾಸ ಮತ್ತು ಸಂಪರ್ಕ ವಿವರವನ್ನು ದೃಢೀಕರಿಸಿ.'
+            : 'Please confirm your delivery address and contact details above ("Deliver to this address") before placing your order.'
         );
         return;
       }
+    } else if (!pickupContactConfirmed) {
+      setFormError(
+        lang === 'kn'
+          ? 'ಪಾವತಿಗೆ ಮುಂದುವರಿಯುವ ಮೊದಲು ದಯವಿಟ್ಟು ಮೇಲಿನ "ಸಂಪರ್ಕ ವಿವರ ದೃಢೀಕರಿಸಿ" ಬಟನ್ ಕ್ಲಿಕ್ ಮಾಡಿ.'
+          : 'Please confirm your contact details above before proceeding to payment.'
+      );
+      return;
     }
 
     if (!user) {
@@ -1024,6 +1060,14 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
     }
 
     if (paymentMethod === 'UPI') {
+      if (upiLaunchStatus === 'cancelled') {
+        setFormError(
+          lang === 'kn'
+            ? 'UPI ಪಾವತಿ ರದ್ದುಗೊಂಡಿದೆ ಅಥವಾ ವಿಫಲವಾಗಿದೆ. ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ ಅಥವಾ Cash on Delivery ಆಯ್ಕೆಮಾಡಿ.'
+            : 'Your UPI payment was marked cancelled or failed. Click "Retry UPI Payment" or switch to Cash on Delivery.'
+        );
+        return;
+      }
       if (!hasMerchantUpi) {
         setFormError(
           lang === 'kn'
@@ -1042,6 +1086,7 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
       }
     }
 
+    submitInFlightRef.current = true;
     setFormError(null);
     setStockConflictDetected(false);
     setSubmitting(true);
@@ -1100,12 +1145,13 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
         setSubmittingPhase('saving');
         const placed = await placeTrackedOrder({
           storeId: cartStoreId,
-          customerName: customerName.trim(),
-          customerPhone: customerPhone.trim(),
+          customerName: cleanName,
+          customerPhone: validMobile,
           customerEmail: resolvedEmail,
           customerAddress: resolvedAddress,
           fulfilmentMode: effectiveFulfilmentMode,
           paymentMethod: 'COD',
+          checkoutAttemptId,
           items: orderItems,
           subtotal: summary.subtotal,
           discount: summary.discount,
@@ -1114,6 +1160,7 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
         });
 
         setDraftOrderRef(generateUniqueOrderNumber());
+        setCheckoutAttemptId(generateAttemptToken());
         onPlaceOrder({
           id: placed.orderId,
           orderNumber: placed.orderNumber,
@@ -1128,10 +1175,11 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
           discount: summary.discount,
           deliveryFee: summary.deliveryFee,
           grandTotal: summary.grandTotal,
-          customerName: customerName.trim(),
-          customerPhone: customerPhone.trim(),
+          customerName: cleanName,
+          customerPhone: validMobile,
           customerEmail: resolvedEmail,
           customerAddress: resolvedAddress,
+          items: orderItems,
         });
         return;
       }
@@ -1148,8 +1196,8 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
       const placedUpi = await placeUpiQrOrderWithUtr({
         orderNumber: draftOrderRef,
         storeId: cartStoreId,
-        customerName: customerName.trim(),
-        customerPhone: customerPhone.trim(),
+        customerName: cleanName,
+        customerPhone: validMobile,
         customerEmail: resolvedEmail,
         customerAddress: resolvedAddress,
         fulfilmentMode: effectiveFulfilmentMode,
@@ -1157,6 +1205,7 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
         merchantUpiId,
         utrNumber: utrInput,
         paymentScreenshotUrl: uploadedProofUrl,
+        checkoutAttemptId,
         items: orderItems,
         subtotal: summary.subtotal,
         discount: summary.discount,
@@ -1167,6 +1216,7 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
       setUtrInput('');
       clearScreenshot();
       setDraftOrderRef(generateUniqueOrderNumber());
+      setCheckoutAttemptId(generateAttemptToken());
 
       onPlaceOrder({
         id: placedUpi.orderId,
@@ -1187,18 +1237,16 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
         discount: summary.discount,
         deliveryFee: summary.deliveryFee,
         grandTotal: summary.grandTotal,
-        customerName: customerName.trim(),
-        customerPhone: customerPhone.trim(),
+        customerName: cleanName,
+        customerPhone: validMobile,
         customerEmail: resolvedEmail,
         customerAddress: resolvedAddress,
+        items: orderItems,
       });
     } catch (err) {
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'Could not submit your order. Please try again.';
-      setFormError(msg);
+      setFormError(formatFirestoreCheckoutError(err, lang));
     } finally {
+      submitInFlightRef.current = false;
       setSubmitting(false);
       setSubmittingPhase('idle');
     }
@@ -1210,12 +1258,14 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
 
   const requiresDeliveryAddressConfirm =
     effectiveFulfilmentMode === 'shop-delivery';
-  const isCheckoutAddressReady =
-    !requiresDeliveryAddressConfirm ||
-    (deliveryAddressConfirmed &&
+  const isCheckoutContactReady = requiresDeliveryAddressConfirm
+    ? deliveryAddressConfirmed &&
       Boolean(customerAddress.trim()) &&
-      Boolean(customerName.trim()) &&
-      Boolean(customerPhone.trim()));
+      customerName.trim().length >= 2 &&
+      Boolean(extractValidIndianMobile(customerPhone))
+    : pickupContactConfirmed &&
+      customerName.trim().length >= 2 &&
+      Boolean(extractValidIndianMobile(customerPhone));
 
   const buildStructuredDisplayAddress = (): string => {
     if (activeSavedAddress) {
@@ -1240,20 +1290,82 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
     return customerAddress;
   };
 
+  const handleConfirmPickupContact = async () => {
+    const cleanName = customerName.trim();
+    const validMobile = extractValidIndianMobile(customerPhone);
+    if (cleanName.length < 2) {
+      setPickupContactError(
+        lang === 'kn'
+          ? 'ದಯವಿಟ್ಟು ಕನಿಷ್ಠ 2 ಅಕ್ಷರಗಳ ನಿಮ್ಮ ಹೆಸರನ್ನು ನಮೂದಿಸಿ.'
+          : 'Please enter your full name (at least 2 characters).'
+      );
+      return;
+    }
+    if (!validMobile) {
+      setPickupContactError(
+        lang === 'kn'
+          ? 'ದಯವಿಟ್ಟು ಮಾನ್ಯವಾದ 10-ಅಂಕಿಯ ಭಾರತೀಯ ಮೊಬೈಲ್ ಸಂಖ್ಯೆಯನ್ನು ನಮೂದಿಸಿ.'
+          : 'Please enter a valid 10-digit Indian mobile number.'
+      );
+      return;
+    }
+    setCustomerName(cleanName);
+    setCustomerPhone(validMobile);
+    setPickupContactConfirmed(true);
+    setPickupContactError(null);
+    setFormError(null);
+    if (user) {
+      void Promise.all([
+        upsertCustomerProfileDoc({
+          ...customerProfile,
+          name: cleanName,
+          mobile: validMobile,
+          whatsappNumber: customerProfile.whatsappNumber || validMobile,
+        }),
+        updateUserAccountProfile(user.uid, {
+          name: cleanName,
+          phone: validMobile,
+          address: customerProfile.address || customerAddress,
+        }).catch(() => undefined),
+      ]);
+    }
+  };
+
+  const handleMarkUpiCancelledOrFailed = () => {
+    upiLaunchCancelRef.current?.();
+    upiLaunchCancelRef.current = null;
+    setUpiLaunchStatus('cancelled');
+    setUpiLaunchNotice(null);
+    setUtrInput('');
+    clearScreenshot();
+    setFormError(null);
+    setDraftOrderRef(generateUniqueOrderNumber());
+    setCheckoutAttemptId(generateAttemptToken());
+  };
+
+  const handleRetryUpiPayment = () => {
+    setUpiLaunchStatus('idle');
+    setUpiLaunchNotice(null);
+    setFormError(null);
+    setDraftOrderRef(generateUniqueOrderNumber());
+    setCheckoutAttemptId(generateAttemptToken());
+  };
+
   const handleDeliverToThisAddress = () => {
     const cleanName = customerName.trim();
-    const cleanPhoneDigits = customerPhone.replace(/\D/g, '');
+    const validMobile = extractValidIndianMobile(customerPhone);
     const bestAddr = buildStructuredDisplayAddress().trim();
-    if (cleanName.length < 2 || cleanPhoneDigits.length < 10 || bestAddr.length < 5) {
+    if (cleanName.length < 2 || !validMobile || bestAddr.length < 5) {
       populateAddressFormFromState();
       setIsEditingAddress(true);
       setAddressFormError(
         lang === 'kn'
           ? 'ದಯವಿಟ್ಟು ಹೆಸರು, 10-ಅಂಕಿಯ ಮೊಬೈಲ್ ಸಂಖ್ಯೆ ಮತ್ತು ಸಂಪೂರ್ಣ ವಿಳಾಸ ವಿವರಗಳನ್ನು ನಮೂದಿಸಿ.'
-          : 'Please complete your name, 10-digit mobile number, and delivery address details.'
+          : 'Please complete your name, valid 10-digit mobile number, and delivery address details.'
       );
       return;
     }
+    setCustomerPhone(validMobile);
     setCustomerAddress(bestAddr);
     setDeliveryAddressConfirmed(true);
     setIsEditingAddress(false);
@@ -1782,17 +1894,68 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
                         {lastOrder.status}
                       </span>
                     </div>
-                    <div className="flex justify-between border-t border-[#E6DFD1] pt-2 text-sm font-bold text-[#1F241F] tabular-nums">
-                      <span>
-                        {lastOrder.paymentMethod === 'UPI'
-                          ? lang === 'kn'
-                            ? 'ಸಲ್ಲಿಸಿದ ಮೊತ್ತ'
-                            : 'Amount Submitted'
-                          : lang === 'kn'
-                            ? 'ಪಾವತಿಸಬೇಕಾದ ನಗದು'
-                            : 'Cash Payable'}
-                      </span>
-                      <span>₹{lastOrder.grandTotal}</span>
+
+                    {lastOrder.items && lastOrder.items.length > 0 && (
+                      <div className="border-t border-[#E6DFD1] pt-2 space-y-1">
+                        <p className="text-[10.5px] font-semibold uppercase tracking-wide text-[#6B7069]">
+                          {lang === 'kn'
+                            ? `ಆರ್ಡರ್ ವಸ್ತುಗಳು (${lastOrder.items.length})`
+                            : `Items Ordered (${lastOrder.items.length})`}
+                        </p>
+                        <ul className="space-y-1 text-[11px] text-[#3C413B]">
+                          {lastOrder.items.map((item) => (
+                            <li
+                              key={item.productId}
+                              className="flex justify-between gap-2 tabular-nums"
+                            >
+                              <span className="truncate">
+                                {lang === 'kn' ? item.nameKn : item.nameEn} (
+                                {item.quantityLabel || item.quantity})
+                              </span>
+                              <span className="shrink-0 font-semibold text-[#1F241F]">
+                                ₹{formatExactInr(item.lineTotal)}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    <div className="space-y-1 border-t border-[#E6DFD1] pt-2 text-[11px] tabular-nums">
+                      <div className="flex justify-between text-[#6B7069]">
+                        <span>{lang === 'kn' ? 'ಉಪ-ಒಟ್ಟು' : 'Subtotal'}</span>
+                        <span>₹{formatExactInr(lastOrder.subtotal)}</span>
+                      </div>
+                      {lastOrder.discount > 0 && (
+                        <div className="flex justify-between font-medium text-[#236B48]">
+                          <span>{lang === 'kn' ? 'ರಿಯಾಯಿತಿ' : 'Discount'}</span>
+                          <span>− ₹{formatExactInr(lastOrder.discount)}</span>
+                        </div>
+                      )}
+                      <div className="flex justify-between text-[#6B7069]">
+                        <span>
+                          {lang === 'kn' ? 'ವಿತರಣಾ ಶುಲ್ಕ' : 'Fulfilment Fee'}
+                        </span>
+                        <span>
+                          {lastOrder.deliveryFee === 0
+                            ? lang === 'kn'
+                              ? 'ಉಚಿತ'
+                              : 'Free'
+                            : `₹${formatExactInr(lastOrder.deliveryFee)}`}
+                        </span>
+                      </div>
+                      <div className="flex justify-between pt-1 text-sm font-bold text-[#1F241F]">
+                        <span>
+                          {lastOrder.paymentMethod === 'UPI'
+                            ? lang === 'kn'
+                              ? 'ಸಲ್ಲಿಸಿದ ಮೊತ್ತ'
+                              : 'Amount Submitted'
+                            : lang === 'kn'
+                              ? 'ಪಾವತಿಸಬೇಕಾದ ನಗದು'
+                              : 'Cash Payable'}
+                        </span>
+                        <span>₹{formatExactInr(lastOrder.grandTotal)}</span>
+                      </div>
                     </div>
                   </div>
 
@@ -2918,6 +3081,141 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
                     </div>
                   )}
 
+                  {/* Contact Details Confirmation Card (for Self Pickup) */}
+                  {effectiveFulfilmentMode === 'self-pickup' && (
+                    <div
+                      data-testid="checkout-pickup-contact-card"
+                      className={`rounded-2xl border bg-white p-4 transition-colors ${
+                        pickupContactConfirmed
+                          ? 'border-[#9AD0AE] bg-[#FAFDFB]'
+                          : 'border-[#E8CBA1] bg-[#FFFCF6]'
+                      }`}
+                    >
+                      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Store className="h-4 w-4 text-[#236B48]" />
+                          <h3 className="text-xs font-semibold uppercase tracking-wider text-[#1F241F]">
+                            {lang === 'kn'
+                              ? 'ಪಿಕಪ್ ಮತ್ತು ಸಂಪರ್ಕ ವಿವರ ದೃಢೀಕರಣ'
+                              : 'Confirm Contact & Pickup Details'}
+                          </h3>
+                        </div>
+                        {pickupContactConfirmed ? (
+                          <span className="inline-flex items-center gap-1 rounded-md bg-[#EAF5EE] px-2 py-0.5 text-[10.5px] font-bold text-[#1E5C3E]">
+                            <CheckCircle2 className="h-3 w-3" />
+                            {lang === 'kn' ? 'ದೃಢೀಕರಿಸಲಾಗಿದೆ' : 'Confirmed'}
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 rounded-md bg-[#FEF5E2] px-2 py-0.5 text-[10.5px] font-bold text-[#8E5B0C]">
+                            {lang === 'kn'
+                              ? 'ದೃಢೀಕರಣ ಅಗತ್ಯವಿದೆ'
+                              : 'Confirm to Proceed'}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="mb-3 rounded-xl border border-[#ECE7DC] bg-white p-2.5 text-xs">
+                        <p className="text-[10.5px] font-semibold uppercase tracking-wide text-[#757A73]">
+                          {lang === 'kn' ? 'ಅಂಗಡಿ ಪಿಕಪ್ ಸ್ಥಳ' : 'Pickup Store'}
+                        </p>
+                        <p className="font-semibold text-[#1F241F]">
+                          {lang === 'kn' ? basketStore.nameKn : basketStore.nameEn}
+                        </p>
+                        <p className="text-[11px] text-[#5F645E]">
+                          {lang === 'kn'
+                            ? basketStore.addressKn
+                            : basketStore.addressEn}
+                        </p>
+                      </div>
+
+                      {!pickupContactConfirmed ? (
+                        <div className="space-y-2.5">
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                            <div>
+                              <label className="mb-0.5 block text-[10.5px] font-semibold text-[#4B504A]">
+                                {lang === 'kn' ? 'ಪೂರ್ಣ ಹೆಸರು *' : 'Full Name *'}
+                              </label>
+                              <input
+                                type="text"
+                                value={customerName}
+                                onChange={(e) => {
+                                  setCustomerName(e.target.value);
+                                  setPickupContactError(null);
+                                }}
+                                placeholder={
+                                  lang === 'kn' ? 'ನಿಮ್ಮ ಹೆಸರು' : 'Your full name'
+                                }
+                                maxLength={100}
+                                className="w-full rounded-xl border border-[#E2DCCE] bg-[#FCFBF7] px-3 py-2 text-xs text-[#1F241F] focus:border-[#236B48] focus:bg-white focus:outline-none"
+                              />
+                            </div>
+                            <div>
+                              <label className="mb-0.5 block text-[10.5px] font-semibold text-[#4B504A]">
+                                {lang === 'kn'
+                                  ? '10-ಅಂಕಿಯ ಮೊಬೈಲ್ ಸಂಖ್ಯೆ *'
+                                  : '10-Digit Mobile Number *'}
+                              </label>
+                              <input
+                                type="tel"
+                                value={customerPhone}
+                                onChange={(e) => {
+                                  setCustomerPhone(e.target.value);
+                                  setPickupContactError(null);
+                                }}
+                                placeholder={
+                                  lang === 'kn'
+                                    ? '10-ಅಂಕಿಯ ಮೊಬೈಲ್ ಸಂಖ್ಯೆ'
+                                    : 'e.g. 9876543210'
+                                }
+                                maxLength={14}
+                                className="w-full rounded-xl border border-[#E2DCCE] bg-[#FCFBF7] px-3 py-2 text-xs text-[#1F241F] tabular-nums focus:border-[#236B48] focus:bg-white focus:outline-none"
+                              />
+                            </div>
+                          </div>
+
+                          {pickupContactError && (
+                            <p className="text-[11px] font-medium text-[#B84A27]">
+                              {pickupContactError}
+                            </p>
+                          )}
+
+                          <button
+                            type="button"
+                            data-testid="confirm-pickup-contact-btn"
+                            onClick={() => void handleConfirmPickupContact()}
+                            className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl bg-[#236B48] px-3.5 py-2.5 text-xs font-semibold text-white hover:bg-[#1B5539] cursor-pointer"
+                          >
+                            <Check className="h-3.5 w-3.5" />
+                            <span>
+                              {lang === 'kn'
+                                ? 'ಸಂಪರ್ಕ ವಿವರ ದೃಢೀಕರಿಸಿ'
+                                : 'Confirm Contact Details'}
+                            </span>
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="flex items-center justify-between gap-2 rounded-xl border border-[#BBDAC6] bg-[#EAF5EE] px-3 py-2 text-xs text-[#1E5C3E]">
+                          <div className="min-w-0">
+                            <p className="truncate font-semibold">
+                              {customerName} ·{' '}
+                              <span className="tabular-nums">
+                                {customerPhone}
+                              </span>
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setPickupContactConfirmed(false)}
+                            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#BBDAC6] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#1E5C3E] hover:bg-[#F5FBF7] cursor-pointer"
+                          >
+                            <Pencil className="h-3 w-3" />
+                            <span>{lang === 'kn' ? 'ಬದಲಿಸಿ' : 'Edit'}</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   {/* Customer Contact & Payment Method Form (UPI Apps + Optional QR + Cash on Delivery) */}
                   <form
                     id="kirana-checkout-form"
@@ -2930,32 +3228,37 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
                           ? 'ಪಾವತಿ ವಿಧಾನ ಆಯ್ಕೆಮಾಡಿ'
                           : 'Select Payment Method'}
                       </h3>
-                      {requiresDeliveryAddressConfirm &&
-                        !deliveryAddressConfirmed && (
-                          <span className="rounded bg-[#FEF5E2] px-2 py-0.5 text-[10px] font-semibold text-[#8E5B0C]">
-                            {lang === 'kn'
+                      {!isCheckoutContactReady && (
+                        <span className="rounded bg-[#FEF5E2] px-2 py-0.5 text-[10px] font-semibold text-[#8E5B0C]">
+                          {requiresDeliveryAddressConfirm
+                            ? lang === 'kn'
                               ? 'ಮೊದಲು ವಿಳಾಸ ದೃಢೀಕರಿಸಿ'
-                              : 'Confirm Address First'}
-                          </span>
-                        )}
+                              : 'Confirm Address First'
+                            : lang === 'kn'
+                              ? 'ಮೊದಲು ಸಂಪರ್ಕ ದೃಢೀಕರಿಸಿ'
+                              : 'Confirm Contact First'}
+                        </span>
+                      )}
                     </div>
 
-                    {requiresDeliveryAddressConfirm &&
-                      !deliveryAddressConfirmed && (
-                        <div className="flex items-start gap-2 rounded-xl border border-[#EED9B7] bg-[#FEF9EE] px-3 py-2 text-[11px] text-[#7E520B]">
-                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#B27412]" />
-                          <span>
-                            {lang === 'kn'
+                    {!isCheckoutContactReady && (
+                      <div className="flex items-start gap-2 rounded-xl border border-[#EED9B7] bg-[#FEF9EE] px-3 py-2 text-[11px] text-[#7E520B]">
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#B27412]" />
+                        <span>
+                          {requiresDeliveryAddressConfirm
+                            ? lang === 'kn'
                               ? 'ಪಾವತಿ ವಿಧಾನವನ್ನು ಆಯ್ಕೆಮಾಡಲು ಮತ್ತು ಆರ್ಡರ್ ಸಲ್ಲಿಸಲು ದಯವಿಟ್ಟು ಮೇಲಿನ "ಈ ವಿಳಾಸಕ್ಕೆ ತಲುಪಿಸಿ" ಬಟನ್ ಕ್ಲಿಕ್ ಮಾಡಿ.'
-                              : 'Click "Deliver to this address" (or edit and save your address) above to unlock payment & order confirmation.'}
-                          </span>
-                        </div>
-                      )}
+                              : 'Click "Deliver to this address" (or edit and save your address) above to unlock payment & order confirmation.'
+                            : lang === 'kn'
+                              ? 'ಪಾವತಿಗೆ ಮುಂದುವರಿಯಲು ದಯವಿಟ್ಟು ಮೇಲಿನ "ಸಂಪರ್ಕ ವಿವರ ದೃಢೀಕರಿಸಿ" ಕ್ಲಿಕ್ ಮಾಡಿ.'
+                              : 'Click "Confirm Contact Details" above to unlock payment & order confirmation.'}
+                        </span>
+                      </div>
+                    )}
 
                     <div
                       className={`space-y-3.5 transition-opacity ${
-                        requiresDeliveryAddressConfirm &&
-                        !deliveryAddressConfirmed
+                        !isCheckoutContactReady
                           ? 'pointer-events-none opacity-50'
                           : ''
                       }`}
@@ -3493,6 +3796,62 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
                                     ? 'ಸೂಚನೆ: ಅಂಗಡಿ ಮಾಲೀಕರು ನಿಮ್ಮ UTR ಪಾವತಿಯನ್ನು ಪರಿಶೀಲಿಸುವವರೆಗೆ ಆರ್ಡರ್ "Awaiting Verification" ಸ್ಥಿತಿಯಲ್ಲಿರುತ್ತದೆ.'
                                     : 'Secure verification: Your order stays Awaiting Verification until the shop owner confirms receipt of funds — never marked Paid automatically.'}
                                 </p>
+
+                                {/* Explicit Failed / Cancelled UPI Payment Handling */}
+                                {upiLaunchStatus === 'cancelled' ? (
+                                  <div
+                                    data-testid="upi-cancelled-banner"
+                                    className="rounded-xl border border-[#F2D4C8] bg-[#FDF0EB] p-3 text-[11px] text-[#8E3519] space-y-2"
+                                  >
+                                    <p className="font-semibold">
+                                      {lang === 'kn'
+                                        ? 'UPI ಪಾವತಿ ರದ್ದುಗೊಂಡಿದೆ ಅಥವಾ ವಿಫಲವಾಗಿದೆ'
+                                        : 'UPI Payment Cancelled or Failed'}
+                                    </p>
+                                    <p className="leading-snug">
+                                      {lang === 'kn'
+                                        ? 'ಯಾವುದೇ ಆರ್ಡರ್ ದೃಢಪಟ್ಟಿಲ್ಲ ಮತ್ತು ನಿಮ್ಮ ಬುಟ್ಟಿಯಲ್ಲಿರುವ ವಸ್ತುಗಳು ಸುರಕ್ಷಿತವಾಗಿವೆ. ದಯವಿಟ್ಟು UPI ಮೂಲಕ ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ ಅಥವಾ Cash on Delivery ಆಯ್ಕೆಮಾಡಿ.'
+                                        : 'No order was confirmed and your basket items are safe. Retry UPI payment or switch to Cash on Delivery.'}
+                                    </p>
+                                    <div className="flex flex-wrap gap-2">
+                                      <button
+                                        type="button"
+                                        data-testid="upi-retry-btn"
+                                        onClick={handleRetryUpiPayment}
+                                        className="rounded-lg border border-[#E2C692] bg-white px-2.5 py-1.5 text-[11px] font-semibold text-[#1F241F] hover:bg-[#FAF8F2] cursor-pointer"
+                                      >
+                                        {lang === 'kn'
+                                          ? 'UPI ಮತ್ತೆ ಪ್ರಯತ್ನಿಸಿ'
+                                          : 'Retry UPI Payment'}
+                                      </button>
+                                      <button
+                                        type="button"
+                                        data-testid="upi-switch-cod-btn"
+                                        onClick={() => {
+                                          setPaymentMethod('COD');
+                                          setUpiLaunchStatus('idle');
+                                          setFormError(null);
+                                        }}
+                                        className="rounded-lg bg-[#236B48] px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-[#1B5539] cursor-pointer"
+                                      >
+                                        {lang === 'kn'
+                                          ? 'Cash on Delivery ಆಯ್ಕೆಮಾಡಿ'
+                                          : 'Switch to Cash on Delivery'}
+                                      </button>
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    data-testid="upi-payment-cancelled-btn"
+                                    onClick={handleMarkUpiCancelledOrFailed}
+                                    className="w-full rounded-lg border border-[#E5DFD3] bg-[#FCFBF7] px-3 py-1.5 text-[11px] font-semibold text-[#666B64] hover:border-[#F2D4C8] hover:bg-[#FDF0EB] hover:text-[#B84A27] transition-colors cursor-pointer"
+                                  >
+                                    {lang === 'kn'
+                                      ? 'ಪಾವತಿ ವಿಫಲವಾಗಿದೆ ಅಥವಾ ರದ್ದುಗೊಳಿಸಲಾಗಿದೆಯೇ?'
+                                      : 'Payment Failed or Cancelled? Cancel & Retry / Switch to COD'}
+                                  </button>
+                                )}
                               </div>
                             </>
                           ) : (
@@ -3534,33 +3893,6 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
                           {lang === 'kn'
                             ? 'ನಗದು ಆರ್ಡರ್ ತಕ್ಷಣವೇ ದೃಢಪಡುತ್ತದೆ. ಆರ್ಡರ್ ತಲುಪಿದಾಗ ಅಥವಾ ಅಂಗಡಿಯಲ್ಲಿ ಪಿಕಪ್ ಮಾಡುವಾಗ ನಗದು ಪಾವತಿಸಿ.'
                             : 'Your COD order confirms immediately without online payment. Pay cash at delivery or shop pickup counter.'}
-                        </div>
-                      )}
-
-                      {/* Customer Contact Inputs (shown cleanly for Self Pickup; Delivery uses confirmed Address card above) */}
-                      {effectiveFulfilmentMode === 'self-pickup' && (
-                        <div className="space-y-2 pt-1">
-                          <p className="text-[11px] font-semibold uppercase tracking-wider text-[#666B64]">
-                            {lang === 'kn' ? 'ಪಿಕಪ್ ಸಂಪರ್ಕ ವಿವರ' : 'Pickup Contact Details'}
-                          </p>
-                          <div className="grid grid-cols-2 gap-2">
-                            <input
-                              type="text"
-                              value={customerName}
-                              onChange={(e) => setCustomerName(e.target.value)}
-                              placeholder={lang === 'kn' ? 'ನಿಮ್ಮ ಹೆಸರು' : 'Your name'}
-                              className="rounded-xl border border-[#E5DFD3] bg-[#FCFBF7] px-3 py-2 text-xs text-[#1F241F] focus:border-[#236B48] focus:outline-none"
-                            />
-                            <input
-                              type="tel"
-                              value={customerPhone}
-                              onChange={(e) => setCustomerPhone(e.target.value)}
-                              placeholder={
-                                lang === 'kn' ? 'ಮೊಬೈಲ್ ಸಂಖ್ಯೆ' : 'Mobile number'
-                              }
-                              className="rounded-xl border border-[#E5DFD3] bg-[#FCFBF7] px-3 py-2 text-xs text-[#1F241F] focus:border-[#236B48] focus:outline-none tabular-nums"
-                            />
-                          </div>
                         </div>
                       )}
                     </div>
@@ -3644,8 +3976,10 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
                   disabled={
                     submitting ||
                     summary.availableCount === 0 ||
-                    !isCheckoutAddressReady ||
-                    (paymentMethod === 'UPI' && !hasMerchantUpi)
+                    summary.insufficientItems.length > 0 ||
+                    !isCheckoutContactReady ||
+                    (paymentMethod === 'UPI' &&
+                      (!hasMerchantUpi || upiLaunchStatus === 'cancelled'))
                   }
                   className="flex w-full items-center justify-center gap-2 rounded-xl py-3 text-sm font-semibold text-white transition-opacity hover:opacity-95 disabled:cursor-not-allowed disabled:opacity-55 cursor-pointer"
                   style={{ backgroundColor: basketStore.accentHex }}
@@ -3668,18 +4002,25 @@ export const BasketBarAndDrawer: React.FC<BasketBarAndDrawerProps> = ({
                             : lang === 'kn'
                               ? 'COD ಆರ್ಡರ್ ದೃಢೀಕರಿಸಲಾಗುತ್ತಿದೆ...'
                               : 'Confirming COD Order...'
-                      : requiresDeliveryAddressConfirm &&
-                          !deliveryAddressConfirmed
+                      : summary.insufficientItems.length > 0
                         ? lang === 'kn'
-                          ? 'ಮೇಲೆ ವಿತರಣಾ ವಿಳಾಸ ದೃಢೀಕರಿಸಿ'
-                          : 'Confirm Delivery Address Above First'
-                        : paymentMethod === 'UPI'
-                          ? lang === 'kn'
-                            ? `UPI ಪಾವತಿ ಸಲ್ಲಿಸಿ • ₹${formatExactInr(summary.grandTotal)}`
-                            : `Submit UPI Payment • ₹${formatExactInr(summary.grandTotal)}`
-                          : lang === 'kn'
-                            ? `COD ಆರ್ಡರ್ ದೃಢೀಕರಿಸಿ • ₹${formatExactInr(summary.grandTotal)}`
-                            : `Place COD Order • ₹${formatExactInr(summary.grandTotal)}`}
+                          ? 'ಚೆಕ್‌ಔಟ್‌ಗಾಗಿ ಲಭ್ಯವಿಲ್ಲದ ವಸ್ತುಗಳನ್ನು ಸರಿಹೊಂದಿಸಿ'
+                          : 'Resolve Unavailable Items Above to Checkout'
+                        : !isCheckoutContactReady
+                          ? requiresDeliveryAddressConfirm
+                            ? lang === 'kn'
+                              ? 'ಮೇಲೆ ವಿತರಣಾ ವಿಳಾಸ ದೃಢೀಕರಿಸಿ'
+                              : 'Confirm Delivery Address Above First'
+                            : lang === 'kn'
+                              ? 'ಮೇಲೆ ಸಂಪರ್ಕ ವಿವರ ದೃಢೀಕರಿಸಿ'
+                              : 'Confirm Contact Details Above First'
+                          : paymentMethod === 'UPI'
+                            ? lang === 'kn'
+                              ? `UPI ಪಾವತಿ ಸಲ್ಲಿಸಿ • ₹${formatExactInr(summary.grandTotal)}`
+                              : `Submit UPI Payment • ₹${formatExactInr(summary.grandTotal)}`
+                            : lang === 'kn'
+                              ? `COD ಆರ್ಡರ್ ದೃಢೀಕರಿಸಿ • ₹${formatExactInr(summary.grandTotal)}`
+                              : `Place COD Order • ₹${formatExactInr(summary.grandTotal)}`}
                   </span>
                   {!submitting && <ArrowRight className="h-4 w-4" />}
                 </button>

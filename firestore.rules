@@ -387,7 +387,7 @@ service cloud.firestore {
         && (!('customerWhatsapp' in incoming()) || (incoming().customerWhatsapp is string && incoming().customerWhatsapp.size() <= 24))
         && (!('customerWhatsappConsent' in incoming()) || incoming().customerWhatsappConsent is bool)
         && incoming().customerAddress is string
-        && incoming().customerAddress.size() <= 240
+        && incoming().customerAddress.size() >= 5 && incoming().customerAddress.size() <= 240
         && incoming().fulfilmentMode in ['self-pickup', 'shop-delivery']
         && incoming().paymentMethod in ['UPI', 'COD', 'Cash on Delivery']
         && isValidPaymentStatus(incoming().paymentStatus)
@@ -412,7 +412,7 @@ service cloud.firestore {
         )
         && incoming().stockDeducted is bool
         && incoming().items is list
-        && incoming().items.size() >= 1 && incoming().items.size() <= 50
+        && incoming().items.size() >= 1 && incoming().items.size() <= 100
         && incoming().items[0] is map
         && incoming().totalItems is int
         && incoming().totalItems >= 1 && incoming().totalItems <= 500
@@ -646,20 +646,20 @@ service cloud.firestore {
               && (
                 (
                   incoming().diff(existing()).affectedKeys().hasOnly(['stockQty', 'stockBaseQty', 'available', 'lastOrderId', 'updatedAt'])
-                  && incoming().stockQty <= existing().stockQty
                   && (
-                    !('stockBaseQty' in existing())
-                    || (
-                      'stockBaseQty' in incoming()
+                    (
+                      'stockBaseQty' in existing()
+                      && 'stockBaseQty' in incoming()
                       && incoming().stockBaseQty < existing().stockBaseQty
-                      && (existing().stockBaseQty - incoming().stockBaseQty) <= 50000
+                      && incoming().stockBaseQty >= 0
+                      && (existing().stockBaseQty - incoming().stockBaseQty) <= 250000
+                      && (incoming().stockQty == incoming().stockBaseQty || incoming().stockQty <= existing().stockQty)
                     )
-                  )
-                  && (
-                    ('stockBaseQty' in existing())
                     || (
-                      incoming().stockQty < existing().stockQty
-                      && (existing().stockQty - incoming().stockQty) <= 50000
+                      !('stockBaseQty' in existing())
+                      && incoming().stockQty < existing().stockQty
+                      && incoming().stockQty >= 0
+                      && (existing().stockQty - incoming().stockQty) <= 250000
                     )
                   )
                 )
@@ -667,7 +667,7 @@ service cloud.firestore {
                   // One-time atomic upgrade of legacy unpriced zero-stock stub on first customer order
                   existing().price == 0
                   && existing().stockQty == 0
-                  && !('lastOrderId' in existing())
+                  && (!('lastOrderId' in existing()) || existing().lastOrderId == null || existing().lastOrderId == '')
                   && isStandardSeedKeysOnly()
                   && incoming().price > 0
                   && incoming().stockQty <= 100000
@@ -694,7 +694,8 @@ service cloud.firestore {
       allow get: if isSignedIn()
         && isValidId(orderId)
         && (
-          existing().customerUid == request.auth.uid
+          resource == null
+          || existing().customerUid == request.auth.uid
           || isShopOwner(existing().storeId)
         );
 

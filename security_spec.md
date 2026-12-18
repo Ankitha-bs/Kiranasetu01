@@ -2,27 +2,29 @@
 
 ## Phase 0: Data Invariants & Access Matrix
 1. **Per-Shop Strict Isolation (`shops/{shopId}`)**
-   - Valid `shopId` values are strictly `malgudi-angadi`, `akki-bele-house`, `sakkare-spice`, `chitha-express`.
-   - `shops/{shopId}` stores ONLY non-PII ownership and delivery serviceability fields (`shopId`, `nameEn`, `ownerUid`, optional `deliveryRadiusKm` bounded `0.5 <= deliveryRadiusKm <= 50`, `updatedAt`).
+   - Valid `shopId` values are lowercase alphanumeric/hyphen/underscore slugs (`^[a-z0-9][a-z0-9_-]{1,62}[a-z0-9]$`, supporting both preset shops and custom Google Maps registered shops).
+   - `shops/{shopId}` stores ONLY non-PII ownership, Google Maps shop coordinates/address, delivery radius, business hours, and configurable merchant UPI settings (`shopId`, `nameEn`, `ownerUid`, `deliveryRadiusKm`, `merchantUpiId`, `merchantUpiName`, `openingTime`, `closingTime`, `manualStatus`, `updatedAt`).
    - Once claimed by `ownerUid`, no other authenticated user can overwrite `ownerUid`, change `deliveryRadiusKm`, edit `shops/{shopId}/inventory/*`, read/write `shops/{shopId}/inventoryCosts/*`, or read/update orders for `shopId`.
 
 2. **Public Inventory vs Private Cost Pricing**
    - `shops/{shopId}/inventory/{productId}` is publicly readable (`get`, `list`) so customers can browse live stock quantities and selling prices across neighborhood shops without forced login.
    - `shops/{shopId}/inventoryCosts/{productId}` is strictly private to `isShopOwner(shopId)` — neither customers nor other shop owners can read or write cost prices.
-   - Customer stock decrement on checkout is permitted ONLY atomically in the same transaction as creating a brand-new `orders/{orderId}` owned by `request.auth.uid` for the same `shopId`, verified via `!exists(...) && existsAfter(...) && getAfter(...)`.
+   - Customer stock decrement on COD checkout is permitted ONLY atomically in the same transaction as creating a brand-new COD `orders/{orderId}` owned by `request.auth.uid` for the same `shopId`, verified via `!exists(...) && existsAfter(...) && getAfter(...)`.
 
-3. **Order Confidentiality & 6-Stage State Machine (`orders/{orderId}`)**
+3. **Order Confidentiality & Payment State Machine (`orders/{orderId}` & `usedUtrs/{utrKey}`)**
    - Contains customer PII (`customerName`, `customerPhone`, `customerAddress`). Never publicly readable.
-   - `get` & `list`: allowed ONLY if `resource.data.customerUid == request.auth.uid` OR `isShopOwner(resource.data.storeId)`.
-   - `create`: allowed ONLY for verified signed-in users (`request.auth.token.email_verified == true`), with `customerUid == request.auth.uid`, `status == 'New Order'`, valid enums, bounded totals, and `createdAt == request.time && updatedAt == request.time`.
-   - `update`: allowed ONLY for `isShopOwner(existing().storeId)`, modifying ONLY `['status', 'paymentStatus', 'updatedAt']`, blocked once `existing().status in ['Completed', 'Cancelled']` (terminal state lock), with `updatedAt == request.time`.
+   - `get` (for non-existent idempotent ID checks or owned docs) & `list`: allowed ONLY if `resource.data.customerUid == request.auth.uid` OR `isShopOwner(resource.data.storeId)`.
+   - `create`: allowed ONLY for signed-in users (`request.auth != null`) with `customerUid == request.auth.uid`, valid phone/address/totals, `createdAt == request.time && updatedAt == request.time`:
+     - **COD (`'COD'` / `'Cash on Delivery'`)**: `paymentStatus == 'Pending'`, `status in ['Order Confirmed', 'Order Placed', 'New Order']`, `stockDeducted == true`.
+     - **UPI (`'UPI'`)**: strictly `paymentStatus == 'Awaiting Verification'`, `status == 'Awaiting Payment Verification'`, `stockDeducted == false`, and an atomic `/usedUtrs/{utrNumber}` lock created in the same transaction. Customers can NEVER self-verify UPI payments.
+   - `update`: allowed ONLY for `isShopOwner(existing().storeId)`, locked once `existing().status in ['Completed', 'Delivered', 'Cancelled', 'Payment Rejected']` (except marking Delivered COD cash as Paid), with `updatedAt == request.time`.
    - `delete`: forbidden (`false`) to preserve financial audit trail.
 
 4. **Email/Password Role Isolation (`users/{uid}`)**
    - Stores each authenticated user's `uid`, `email`, `name`, immutable `role` (`'customer'` or `'owner'`), and optional contact details.
    - Strictly readable and writable ONLY by `request.auth.uid == uid`; `list` and `delete` are forbidden (`false`).
    - `role`, `uid`, and `createdAt` are strictly immutable on update (`incoming().role == existing().role`).
-   - Only accounts with `users/{uid}.role == 'owner'` may claim an unclaimed shop at `/shops/{shopId}`.
+   - Only accounts with `users/{uid}.role == 'owner'` may register or claim a shop at `/shops/{shopId}`.
 
 5. **Customer Saved Addresses & Coordinates (`customers/{uid}/addresses/{addressId}`)**
    - Strictly private PII (`houseNumber`, `streetName`, `area`, `landmark`, `city`, `pincode`, `formattedAddress`, `lat`, `lng`).
