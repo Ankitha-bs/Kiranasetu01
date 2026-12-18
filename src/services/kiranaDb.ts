@@ -2396,6 +2396,27 @@ function buildOrderDocRef(uid: string, checkoutAttemptId?: string) {
   return doc(collection(db, 'orders'));
 }
 
+function consolidateOrderItemsByProductId(
+  items: KiranaOrderItem[]
+): KiranaOrderItem[] {
+  const byId = new Map<string, KiranaOrderItem>();
+  for (const item of items) {
+    const pid = String(item.productId ?? '').trim();
+    if (!pid) continue;
+    const prev = byId.get(pid);
+    if (!prev) {
+      byId.set(pid, { ...item });
+    } else {
+      byId.set(pid, {
+        ...prev,
+        quantity: Math.max(1, Math.round(prev.quantity + item.quantity)),
+        lineTotal: Math.round((prev.lineTotal + item.lineTotal) * 100) / 100,
+      });
+    }
+  }
+  return Array.from(byId.values());
+}
+
 /**
  * Places a real tracked single-shop order inside an atomic Firestore transaction.
  * - Verifies available canonical base-unit stock for every ordered item (blocks overselling).
@@ -2426,13 +2447,21 @@ export async function placeTrackedOrder(
   if (!params.items.length || params.items.length > 100) {
     throw new Error('Your basket must contain between 1 and 100 items to place an order.');
   }
+  if (!isValidShopIdSlug(params.storeId)) {
+    throw new Error('Selected shop identifier is invalid. Please re-select the shop and try again.');
+  }
+
+  const consolidatedItems = consolidateOrderItemsByProductId(params.items);
+  if (!consolidatedItems.length) {
+    throw new Error('Your basket must contain at least 1 valid product.');
+  }
 
   await user.getIdToken();
 
   const orderRef = buildOrderDocRef(user.uid, params.checkoutAttemptId);
   let resolvedOrderNumber = `KS-${Math.floor(1000 + Math.random() * 9000)}`;
   // Line-item count (keeps totalItems <= 500 even when base quantities are in grams/ml)
-  const totalItems = Math.max(1, Math.min(500, Math.round(params.items.length)));
+  const totalItems = Math.max(1, Math.min(500, Math.round(consolidatedItems.length)));
   const safeSubtotal = Math.max(0.01, Math.round(params.subtotal * 100) / 100);
   const safeDiscount = Math.min(
     safeSubtotal,
@@ -2466,7 +2495,7 @@ export async function placeTrackedOrder(
 
       // 1. Read all inventory documents first (Firestore requires all reads before writes)
       const invReads = await Promise.all(
-        params.items.map(async (item) => {
+        consolidatedItems.map(async (item) => {
           const ref = doc(db, 'shops', params.storeId, 'inventory', item.productId);
           const snap = await tx.get(ref);
           return { item, ref, snap };
@@ -2626,7 +2655,7 @@ export async function placeTrackedOrder(
         paymentStatus,
         status: 'Order Confirmed' as OrderStatus,
         stockDeducted: true,
-        items: params.items,
+        items: consolidatedItems,
         totalItems,
         subtotal: safeSubtotal,
         discount: safeDiscount,
@@ -2715,6 +2744,14 @@ export async function placeUpiQrOrderWithUtr(
   if (!params.items.length || params.items.length > 100) {
     throw new Error('Your basket must contain between 1 and 100 items to place an order.');
   }
+  if (!isValidShopIdSlug(params.storeId)) {
+    throw new Error('Selected shop identifier is invalid. Please re-select the shop and try again.');
+  }
+
+  const consolidatedItems = consolidateOrderItemsByProductId(params.items);
+  if (!consolidatedItems.length) {
+    throw new Error('Your basket must contain at least 1 valid product.');
+  }
 
   const normalizedUtr = params.utrNumber
     .trim()
@@ -2734,7 +2771,7 @@ export async function placeUpiQrOrderWithUtr(
   let resolvedOrderNumber =
     params.orderNumber.trim().slice(0, 32) ||
     `KS-${Math.floor(100000 + Math.random() * 900000)}`;
-  const totalItems = Math.max(1, Math.min(500, Math.round(params.items.length)));
+  const totalItems = Math.max(1, Math.min(500, Math.round(consolidatedItems.length)));
   const safeSubtotal = Math.max(0.01, Math.round(params.subtotal * 100) / 100);
   const safeDiscount = Math.min(
     safeSubtotal,
@@ -2810,7 +2847,7 @@ export async function placeUpiQrOrderWithUtr(
 
       // 2. Validate live inventory for all items in the basket
       const invReads = await Promise.all(
-        params.items.map(async (item) => {
+        consolidatedItems.map(async (item) => {
           const ref = doc(db, 'shops', params.storeId, 'inventory', item.productId);
           const snap = await tx.get(ref);
           return { item, snap };
@@ -2906,7 +2943,7 @@ export async function placeUpiQrOrderWithUtr(
         transactionId: normalizedUtr,
         status: 'Awaiting Payment Verification' as OrderStatus,
         stockDeducted: false,
-        items: params.items,
+        items: consolidatedItems,
         totalItems,
         subtotal: safeSubtotal,
         discount: safeDiscount,
@@ -2999,10 +3036,11 @@ export async function verifyShopUpiPayment(
 
       const utrSnap = utrRef ? await tx.get(utrRef) : null;
 
-      const itemsToDeduct =
+      const rawItemsToDeduct =
         Array.isArray(orderData.items) && orderData.items.length > 0
           ? (orderData.items as KiranaOrderItem[])
           : order.items;
+      const itemsToDeduct = consolidateOrderItemsByProductId(rawItemsToDeduct);
 
       const invReads = !orderData.stockDeducted
         ? await Promise.all(

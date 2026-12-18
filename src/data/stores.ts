@@ -433,7 +433,8 @@ export function slugifyShopId(name: string): string {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, 44);
+    .slice(0, 44)
+    .replace(/^[-_]+|[-_]+$/g, '');
   if (base.length >= 3) return base;
   return `shop-${base || 'kirana'}-${Math.random().toString(36).slice(2, 6)}`;
 }

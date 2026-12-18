@@ -39,10 +39,33 @@ service cloud.firestore {
         && shopId.matches('^[a-z0-9][a-z0-9_-]{1,62}[a-z0-9]$');
     }
 
+    function isOwnerAccountDoc(userData) {
+      return userData.role == 'owner';
+    }
+
     function isOwnerAccount() {
       return isSignedIn()
         && exists(/databases/$(database)/documents/users/$(request.auth.uid))
-        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'owner';
+        && isOwnerAccountDoc(
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data
+        );
+    }
+
+    function isOwnerBoundToShopDoc(userData, shopId) {
+      return userData.role == 'owner'
+        && (!('shopId' in userData) || userData.shopId == shopId);
+    }
+
+    function isShopOwner(shopId) {
+      return isSignedIn()
+        && isValidShopId(shopId)
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && isOwnerBoundToShopDoc(
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data,
+          shopId
+        )
+        && exists(/databases/$(database)/documents/shops/$(shopId))
+        && get(/databases/$(database)/documents/shops/$(shopId)).data.ownerUid == request.auth.uid;
     }
 
     function ownerHasAssignedShop() {
@@ -65,14 +88,6 @@ service cloud.firestore {
       return ownerHasAssignedShop()
         && exists(/databases/$(database)/documents/shops/$(ownerAssignedShopId()))
         && get(/databases/$(database)/documents/shops/$(ownerAssignedShopId())).data.ownerUid == request.auth.uid;
-    }
-
-    function isShopOwner(shopId) {
-      return isOwnerAccount()
-        && isValidShopId(shopId)
-        && ownerBoundShopIdMatches(shopId)
-        && exists(/databases/$(database)/documents/shops/$(shopId))
-        && get(/databases/$(database)/documents/shops/$(shopId)).data.ownerUid == request.auth.uid;
     }
 
     function isValidCategory(cat) {
@@ -359,6 +374,12 @@ service cloud.firestore {
         && incoming().updatedAt == request.time;
     }
 
+    function isValidBoundUtrOrder(orderData, utrKey) {
+      return orderData.customerUid == request.auth.uid
+        && orderData.storeId == incoming().storeId
+        && orderData.utrNumber == utrKey;
+    }
+
     function isValidNewOrder(orderId) {
       return incoming().keys().hasAll([
           'orderNumber', 'storeId', 'customerUid', 'customerName', 'customerPhone',
@@ -535,23 +556,8 @@ service cloud.firestore {
 
     // ── 1. Shop Ownership Registry, Location, Delivery Radius & Merchant UPI Config (Strict Single-Shop Isolation for Owners) ──
     match /shops/{shopId} {
-      allow get: if isValidShopId(shopId)
-        && (
-          !isOwnerAccount()
-          || (
-            ownerBoundShopIdMatches(shopId)
-            && (
-              resource == null
-              || existing().ownerUid == request.auth.uid
-              || (!ownerHasAssignedShop() && existing().ownerUid == '')
-            )
-          )
-        );
-      allow list: if !isOwnerAccount()
-        || (
-          existing().ownerUid == request.auth.uid
-          && ownerBoundShopIdMatches(existing().shopId)
-        );
+      allow get: if isValidShopId(shopId);
+      allow list: if true;
       allow create: if isSignedIn()
         && isValidShopDoc(shopId)
         && incoming().ownerUid == request.auth.uid
@@ -597,17 +603,24 @@ service cloud.firestore {
 
       // ── 2. Per-Shop Public Inventory ──
       match /inventory/{productId} {
+        function isValidBoundCodOrder(orderData) {
+          return orderData.customerUid == request.auth.uid
+            && orderData.storeId == shopId
+            && orderData.paymentMethod in ['COD', 'Cash on Delivery']
+            && orderData.stockDeducted == true;
+        }
+
         function isCustomerOrderBound() {
           return isSignedIn()
-            && !isOwnerAccount()
+            && 'lastOrderId' in incoming()
             && incoming().lastOrderId is string
-            && incoming().lastOrderId.size() >= 6 && incoming().lastOrderId.size() <= 64
+            && incoming().lastOrderId.size() >= 6
+            && incoming().lastOrderId.size() <= 64
             && !exists(/databases/$(database)/documents/orders/$(incoming().lastOrderId))
             && existsAfter(/databases/$(database)/documents/orders/$(incoming().lastOrderId))
-            && getAfter(/databases/$(database)/documents/orders/$(incoming().lastOrderId)).data.customerUid == request.auth.uid
-            && getAfter(/databases/$(database)/documents/orders/$(incoming().lastOrderId)).data.storeId == shopId
-            && getAfter(/databases/$(database)/documents/orders/$(incoming().lastOrderId)).data.paymentMethod in ['COD', 'Cash on Delivery']
-            && getAfter(/databases/$(database)/documents/orders/$(incoming().lastOrderId)).data.stockDeducted == true;
+            && isValidBoundCodOrder(
+              getAfter(/databases/$(database)/documents/orders/$(incoming().lastOrderId)).data
+            );
         }
 
         function isStandardSeedKeysOnly() {
@@ -618,62 +631,89 @@ service cloud.firestore {
           ]);
         }
 
-        allow get: if isValidShopId(shopId)
-          && isValidId(productId)
-          && (!isOwnerAccount() || isShopOwner(shopId));
-        allow list: if isValidShopId(shopId)
-          && (!isOwnerAccount() || isShopOwner(shopId));
+        function isValidInventoryStockDecrement() {
+          return incoming().diff(existing()).affectedKeys().hasOnly(['stockQty', 'stockBaseQty', 'available', 'lastOrderId', 'updatedAt'])
+            && incoming().productId == productId
+            && isValidId(productId)
+            && incoming().productId.size() <= 80
+            && incoming().storeId == shopId
+            && isValidShopId(shopId)
+            && incoming().stockQty is int
+            && incoming().stockQty >= 0 && incoming().stockQty <= 100000000
+            && incoming().available is bool
+            && incoming().lastOrderId is string
+            && incoming().lastOrderId.size() >= 6 && incoming().lastOrderId.size() <= 64
+            && incoming().updatedAt == request.time
+            && (
+              (
+                'stockBaseQty' in existing()
+                && existing().stockBaseQty is number
+                && 'stockBaseQty' in incoming()
+                && incoming().stockBaseQty is int
+                && incoming().stockBaseQty >= 0
+                && incoming().stockBaseQty <= 100000000
+                && incoming().stockBaseQty < existing().stockBaseQty
+                && (existing().stockBaseQty - incoming().stockBaseQty) <= 250000
+                && (incoming().stockQty == incoming().stockBaseQty || incoming().stockQty <= existing().stockQty)
+              )
+              || (
+                (!('stockBaseQty' in existing()) || !(existing().stockBaseQty is number))
+                && 'stockQty' in existing()
+                && existing().stockQty is number
+                && incoming().stockQty < existing().stockQty
+                && (existing().stockQty - incoming().stockQty) <= 250000
+                && (
+                  !('stockBaseQty' in incoming().diff(existing()).affectedKeys())
+                  || (incoming().stockBaseQty is int && incoming().stockBaseQty >= 0 && incoming().stockBaseQty <= 100000000)
+                )
+              )
+            );
+        }
+
+        function isLegacyStubUpgrade() {
+          return (!('deleted' in existing()) || existing().deleted != true)
+            && (!('isCustom' in existing()) || existing().isCustom != true)
+            && (!('price' in existing()) || existing().price == null || existing().price == 0)
+            && (!('stockQty' in existing()) || existing().stockQty == null || existing().stockQty == 0)
+            && (!('stockBaseQty' in existing()) || existing().stockBaseQty == null || existing().stockBaseQty == 0)
+            && (!('lastOrderId' in existing()) || existing().lastOrderId == null || existing().lastOrderId == '')
+            && isStandardSeedKeysOnly()
+            && incoming().price > 0
+            && incoming().stockQty <= 10000000
+            && (!('stockBaseQty' in incoming()) || incoming().stockBaseQty <= 10000000);
+        }
+
+        allow get: if isValidShopId(shopId) && isValidId(productId);
+        allow list: if true;
 
         allow create: if isValidInventoryDoc(shopId, productId)
           && (
-            isShopOwner(shopId)
-            || (
+            (
               // Atomic initial stock creation & deduction strictly bound to creating a brand-new COD order in the same transaction
               isCustomerOrderBound()
               && isStandardSeedKeysOnly()
               && incoming().price > 0
-              && incoming().stockQty <= 100000
-              && (!('stockBaseQty' in incoming()) || incoming().stockBaseQty <= 100000)
+              && incoming().stockQty <= 10000000
+              && (!('stockBaseQty' in incoming()) || incoming().stockBaseQty <= 10000000)
             )
+            || isShopOwner(shopId)
           );
 
-        allow update: if isValidInventoryDoc(shopId, productId)
-          && (
-            isShopOwner(shopId)
-            || (
-              // Atomic stock decrement strictly bound to creating a brand-new COD order in the same transaction
-              isCustomerOrderBound()
-              && (
-                (
-                  incoming().diff(existing()).affectedKeys().hasOnly(['stockQty', 'stockBaseQty', 'available', 'lastOrderId', 'updatedAt'])
-                  && (
-                    (
-                      'stockBaseQty' in existing()
-                      && 'stockBaseQty' in incoming()
-                      && incoming().stockBaseQty < existing().stockBaseQty
-                      && incoming().stockBaseQty >= 0
-                      && (existing().stockBaseQty - incoming().stockBaseQty) <= 250000
-                      && (incoming().stockQty == incoming().stockBaseQty || incoming().stockQty <= existing().stockQty)
-                    )
-                    || (
-                      !('stockBaseQty' in existing())
-                      && incoming().stockQty < existing().stockQty
-                      && incoming().stockQty >= 0
-                      && (existing().stockQty - incoming().stockQty) <= 250000
-                    )
-                  )
-                )
-                || (
-                  // One-time atomic upgrade of legacy unpriced zero-stock stub on first customer order
-                  existing().price == 0
-                  && existing().stockQty == 0
-                  && (!('lastOrderId' in existing()) || existing().lastOrderId == null || existing().lastOrderId == '')
-                  && isStandardSeedKeysOnly()
-                  && incoming().price > 0
-                  && incoming().stockQty <= 100000
-                  && (!('stockBaseQty' in incoming()) || incoming().stockBaseQty <= 100000)
-                )
+        allow update: if (
+            isValidShopId(shopId)
+            && isValidId(productId)
+            && isValidInventoryStockDecrement()
+            && isCustomerOrderBound()
+          )
+          || (
+            isValidInventoryDoc(shopId, productId)
+            && (
+              (
+                // One-time atomic upgrade of legacy unpriced zero-stock stub on first customer COD order
+                isLegacyStubUpgrade()
+                && isCustomerOrderBound()
               )
+              || isShopOwner(shopId)
             )
           );
 
@@ -789,9 +829,10 @@ service cloud.firestore {
         && isValidUtrKey(utrKey)
         && isValidNewUsedUtr(utrKey)
         && existsAfter(/databases/$(database)/documents/orders/$(incoming().orderId))
-        && getAfter(/databases/$(database)/documents/orders/$(incoming().orderId)).data.customerUid == request.auth.uid
-        && getAfter(/databases/$(database)/documents/orders/$(incoming().orderId)).data.storeId == incoming().storeId
-        && getAfter(/databases/$(database)/documents/orders/$(incoming().orderId)).data.utrNumber == utrKey;
+        && isValidBoundUtrOrder(
+          getAfter(/databases/$(database)/documents/orders/$(incoming().orderId)).data,
+          utrKey
+        );
       allow update: if isSignedIn()
         && isValidUtrKey(utrKey)
         && isValidUsedUtrUpdate(utrKey)

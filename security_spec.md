@@ -3,13 +3,13 @@
 ## Phase 0: Data Invariants & Access Matrix
 1. **Per-Shop Strict Isolation (`shops/{shopId}`)**
    - Valid `shopId` values are lowercase alphanumeric/hyphen/underscore slugs (`^[a-z0-9][a-z0-9_-]{1,62}[a-z0-9]$`, supporting both preset shops and custom Google Maps registered shops).
-   - `shops/{shopId}` stores ONLY non-PII ownership, Google Maps shop coordinates/address, delivery radius, business hours, and configurable merchant UPI settings (`shopId`, `nameEn`, `ownerUid`, `deliveryRadiusKm`, `merchantUpiId`, `merchantUpiName`, `openingTime`, `closingTime`, `manualStatus`, `updatedAt`).
+   - `shops/{shopId}` stores ONLY non-PII ownership, Google Maps shop coordinates/address, delivery radius, business hours, and configurable merchant UPI settings (`shopId`, `nameEn`, `ownerUid`, `deliveryRadiusKm`, `merchantUpiId`, `merchantUpiName`, `openingTime`, `closingTime`, `manualStatus`, `updatedAt`), and is publicly readable (`get`, `list`) for storefront discovery and directory listing.
    - Once claimed by `ownerUid`, no other authenticated user can overwrite `ownerUid`, change `deliveryRadiusKm`, edit `shops/{shopId}/inventory/*`, read/write `shops/{shopId}/inventoryCosts/*`, or read/update orders for `shopId`.
 
 2. **Public Inventory vs Private Cost Pricing**
    - `shops/{shopId}/inventory/{productId}` is publicly readable (`get`, `list`) so customers can browse live stock quantities and selling prices across neighborhood shops without forced login.
    - `shops/{shopId}/inventoryCosts/{productId}` is strictly private to `isShopOwner(shopId)` — neither customers nor other shop owners can read or write cost prices.
-   - Customer stock decrement on COD checkout is permitted ONLY atomically in the same transaction as creating a brand-new COD `orders/{orderId}` owned by `request.auth.uid` for the same `shopId`, verified via `!exists(...) && existsAfter(...) && getAfter(...)`.
+   - Customer stock decrement on COD checkout is permitted ONLY atomically in the same transaction as creating a brand-new COD `orders/{orderId}` owned by `request.auth.uid` for the same `shopId`, verified via `isCustomerOrderBound()` (`!exists(...) && existsAfter(...) && getAfter(...)`) and strict decrement field/bound validation (`isValidInventoryStockDecrement()`).
 
 3. **Order Confidentiality & Payment State Machine (`orders/{orderId}` & `usedUtrs/{utrKey}`)**
    - Contains customer PII (`customerName`, `customerPhone`, `customerAddress`). Never publicly readable.
