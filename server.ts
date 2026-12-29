@@ -55,7 +55,14 @@ function getGeminiClient(): GoogleGenAI | null {
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
     return null;
   }
-  return new GoogleGenAI({ apiKey });
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
 }
 
 async function runGeminiOcrWithFallback(
@@ -105,8 +112,9 @@ async function runGeminiOcrWithFallback(
     { text: prompt },
   ];
 
-  // Fastest path first: gemini-3.5-flash-lite with MINIMAL (zero) thinking overhead,
-  // bounded by timeout so transient stalls fall back cleanly to gemini-4-hydrogen.
+  // Fastest path first: gemini-3.5-flash-lite with MINIMAL thinking overhead,
+  // generous timeout for real phone photos, then fallback to gemini-4-hydrogen (LOW),
+  // and a final retry on gemini-3.5-flash-lite if hydrogen is temporarily overloaded.
   const attempts: Array<{
     model: string;
     thinkingLevel: ThinkingLevel;
@@ -115,12 +123,17 @@ async function runGeminiOcrWithFallback(
     {
       model: 'gemini-3.5-flash-lite',
       thinkingLevel: ThinkingLevel.MINIMAL,
-      timeoutMs: 12000,
+      timeoutMs: 22000,
     },
     {
       model: 'gemini-4-hydrogen',
       thinkingLevel: ThinkingLevel.LOW,
-      timeoutMs: 14000,
+      timeoutMs: 18000,
+    },
+    {
+      model: 'gemini-3.5-flash-lite',
+      thinkingLevel: ThinkingLevel.MINIMAL,
+      timeoutMs: 18000,
     },
   ];
 
@@ -137,6 +150,7 @@ async function runGeminiOcrWithFallback(
             thinkingConfig: { thinkingLevel: attempt.thinkingLevel },
             responseMimeType: 'application/json',
             responseSchema,
+            maxOutputTokens: 2048,
           },
         }),
         new Promise<never>((_, reject) => {
@@ -161,7 +175,7 @@ async function runGeminiOcrWithFallback(
         throw err;
       }
       if (i < attempts.length - 1) {
-        await new Promise((r) => setTimeout(r, 150));
+        await new Promise((r) => setTimeout(r, 250));
       }
     }
   }

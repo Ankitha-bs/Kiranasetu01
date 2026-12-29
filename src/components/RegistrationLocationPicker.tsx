@@ -373,6 +373,7 @@ export const RegistrationLocationPicker: React.FC<
   const [hasInteractedWithPin, setHasInteractedWithPin] = useState(
     Boolean(confirmedLocation)
   );
+  const [preferStreetMap, setPreferStreetMap] = useState(false);
 
   const geocodeAbortRef = useRef<AbortController | null>(null);
   const geocodeTimerRef = useRef<number | null>(null);
@@ -556,12 +557,17 @@ export const RegistrationLocationPicker: React.FC<
           }
         } catch (err) {
           if (err instanceof DOMException && err.name === 'AbortError') return;
+          setGpsStatusMsg(
+            lang === 'kn'
+              ? 'ಈ ಪಿನ್‌ಗೆ ವಿಳಾಸವನ್ನು ಸ್ವಯಂಚಾಲಿತವಾಗಿ ಪಡೆಯಲು ಸಾಧ್ಯವಾಗಲಿಲ್ಲ. ದಯವಿಟ್ಟು ಕೆಳಗೆ ವಿಳಾಸವನ್ನು ಕೈಯಾರೆ ನಮೂದಿಸಿ ದೃಢೀಕರಿಸಿ.'
+              : 'Could not auto-fill address for this pin. Please type your full address below and click Confirm.'
+          );
         } finally {
           setGeocoding(false);
         }
       }, 280);
     },
-    [onConfirmLocation]
+    [onConfirmLocation, lang]
   );
 
   // Discover nearby shops and commercial establishments around the map pin (mode="shop")
@@ -1211,7 +1217,7 @@ export const RegistrationLocationPicker: React.FC<
       ? autocomplete.suggestions
       : manualSearchResults;
 
-  const useInteractiveGoogleMap = gmp.canUseGoogleMaps;
+  const useInteractiveGoogleMap = gmp.canUseGoogleMaps && !preferStreetMap;
 
   return (
     <div className="rounded-2xl border border-[#E5DFD3] bg-[#FCFBF7] p-3.5 space-y-3">
@@ -1615,6 +1621,20 @@ export const RegistrationLocationPicker: React.FC<
           </div>
 
           <div className="flex items-center gap-2">
+            {gmp.canUseGoogleMaps && (
+              <button
+                type="button"
+                onClick={() => setPreferStreetMap((prev) => !prev)}
+                className="inline-flex items-center gap-1 rounded-md border border-[#DFD8CA] bg-[#FCFBF7] px-2 py-0.5 text-[10px] font-semibold text-[#1F241F] hover:bg-[#F3EFE6] cursor-pointer"
+                title={
+                  preferStreetMap
+                    ? 'Switch back to Google Maps'
+                    : 'Switch to OpenStreetMap Street Map view'
+                }
+              >
+                <span>{preferStreetMap ? 'Google Map' : 'Street Map'}</span>
+              </button>
+            )}
             {mode === 'shop' && (
               <button
                 type="button"

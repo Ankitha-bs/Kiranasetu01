@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import {
@@ -15,6 +15,34 @@ function escapeHtml(raw: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+const OSM_TILE_URL = 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png';
+const OSM_ATTRIBUTION = '&copy; OpenStreetMap contributors';
+const CARTO_TILE_URL =
+  'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png';
+const CARTO_ATTRIBUTION = '&copy; OpenStreetMap contributors &copy; CARTO';
+
+function buildPrimaryPinIcon(mode: 'shop' | 'customer', lang: Language): L.DivIcon {
+  const pinColor = mode === 'shop' ? '#B84A27' : '#1D4ED8';
+  const pinLabel =
+    mode === 'shop'
+      ? lang === 'kn'
+        ? 'ಹೊಸ ಅಂಗಡಿ ಪಿನ್'
+        : 'NEW SHOP PIN'
+      : lang === 'kn'
+        ? 'ನಿಮ್ಮ ವಿಳಾಸ ಪಿನ್'
+        : 'YOUR DELIVERY PIN';
+
+  return L.divIcon({
+    className: '',
+    iconSize: [130, 34],
+    iconAnchor: [65, 32],
+    html: `<div style="display:flex;flex-direction:column;align-items:center;pointer-events:auto;">
+      <div style="background:${pinColor};color:#fff;border:2px solid #fff;border-radius:9999px;padding:3px 10px;font-size:10px;font-weight:700;white-space:nowrap;box-shadow:0 4px 12px rgba(0,0,0,0.3);">${escapeHtml(pinLabel)}</div>
+      <div style="width:9px;height:9px;margin-top:-5px;transform:rotate(45deg);background:${pinColor};border-right:2px solid #fff;border-bottom:2px solid #fff;"></div>
+    </div>`,
+  });
 }
 
 export interface LeafletFallbackMapProps {
@@ -50,10 +78,14 @@ export const LeafletFallbackMap: React.FC<LeafletFallbackMapProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
+  const tileLayerRef = useRef<L.TileLayer | null>(null);
   const pinMarkerRef = useRef<L.Marker | null>(null);
   const existingLayerRef = useRef<L.LayerGroup | null>(null);
   const discoveredLayerRef = useRef<L.LayerGroup | null>(null);
   const lastTriggerRef = useRef<number>(0);
+  const tileFallbackUsedRef = useRef(false);
+  const tileErrorCountRef = useRef(0);
+  const [tilesUnavailable, setTilesUnavailable] = useState(false);
 
   const onPinMovedRef = useRef(onPinMoved);
   onPinMovedRef.current = onPinMoved;
@@ -61,63 +93,84 @@ export const LeafletFallbackMap: React.FC<LeafletFallbackMapProps> = ({
   onSelectExistingRef.current = onSelectExistingShop;
   const onSelectDiscoveredRef = useRef(onSelectDiscoveredShop);
   onSelectDiscoveredRef.current = onSelectDiscoveredShop;
+  const draggablePinRef = useRef(draggablePin);
+  draggablePinRef.current = draggablePin;
+  const initialPinRef = useRef(pin);
+  const initialModeRef = useRef(mode);
+  const initialLangRef = useRef(lang);
 
+  // Initialize Leaflet map once and keep it alive across lang/mode toggles
   useEffect(() => {
     const el = containerRef.current;
     if (!el || mapRef.current) return;
 
+    tileFallbackUsedRef.current = false;
+    tileErrorCountRef.current = 0;
+    setTilesUnavailable(false);
+
     const map = L.map(el, {
-      center: [pin.lat, pin.lng],
+      center: [initialPinRef.current.lat, initialPinRef.current.lng],
       zoom: 15,
       zoomControl: true,
     });
 
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      attribution: '&copy; OpenStreetMap contributors',
-      maxZoom: 19,
-    }).addTo(map);
+    const attachTileLayer = (url: string, attribution: string) => {
+      const layer = L.tileLayer(url, {
+        attribution,
+        maxZoom: 19,
+        crossOrigin: true,
+      });
+
+      layer.on('load', () => {
+        tileErrorCountRef.current = 0;
+        setTilesUnavailable(false);
+      });
+
+      layer.on('tileerror', () => {
+        tileErrorCountRef.current += 1;
+        if (tileErrorCountRef.current >= 3) {
+          if (!tileFallbackUsedRef.current) {
+            tileFallbackUsedRef.current = true;
+            tileErrorCountRef.current = 0;
+            if (tileLayerRef.current) {
+              map.removeLayer(tileLayerRef.current);
+            }
+            tileLayerRef.current = attachTileLayer(CARTO_TILE_URL, CARTO_ATTRIBUTION);
+          } else {
+            setTilesUnavailable(true);
+          }
+        }
+      });
+
+      layer.addTo(map);
+      return layer;
+    };
+
+    tileLayerRef.current = attachTileLayer(OSM_TILE_URL, OSM_ATTRIBUTION);
 
     const existingLayer = L.layerGroup().addTo(map);
     const discoveredLayer = L.layerGroup().addTo(map);
 
-    const pinColor = mode === 'shop' ? '#B84A27' : '#1D4ED8';
-    const pinLabel =
-      mode === 'shop'
-        ? lang === 'kn'
-          ? 'ಹೊಸ ಅಂಗಡಿ ಪಿನ್'
-          : 'NEW SHOP PIN'
-        : lang === 'kn'
-          ? 'ನಿಮ್ಮ ವಿಳಾಸ ಪಿನ್'
-          : 'YOUR DELIVERY PIN';
+    const primaryMarker = L.marker(
+      [initialPinRef.current.lat, initialPinRef.current.lng],
+      {
+        icon: buildPrimaryPinIcon(initialModeRef.current, initialLangRef.current),
+        draggable: draggablePinRef.current,
+        zIndexOffset: 900,
+      }
+    ).addTo(map);
 
-    const pinIcon = L.divIcon({
-      className: '',
-      iconSize: [130, 34],
-      iconAnchor: [65, 32],
-      html: `<div style="display:flex;flex-direction:column;align-items:center;pointer-events:auto;">
-        <div style="background:${pinColor};color:#fff;border:2px solid #fff;border-radius:9999px;padding:3px 10px;font-size:10px;font-weight:700;white-space:nowrap;box-shadow:0 4px 12px rgba(0,0,0,0.3);">${escapeHtml(pinLabel)}</div>
-        <div style="width:9px;height:9px;margin-top:-5px;transform:rotate(45deg);background:${pinColor};border-right:2px solid #fff;border-bottom:2px solid #fff;"></div>
-      </div>`,
+    primaryMarker.on('dragend', () => {
+      if (!draggablePinRef.current) return;
+      const pos = primaryMarker.getLatLng();
+      onPinMovedRef.current?.(
+        Number(pos.lat.toFixed(6)),
+        Number(pos.lng.toFixed(6))
+      );
     });
 
-    const primaryMarker = L.marker([pin.lat, pin.lng], {
-      icon: pinIcon,
-      draggable: draggablePin,
-      zIndexOffset: 900,
-    }).addTo(map);
-
-    if (draggablePin) {
-      primaryMarker.on('dragend', () => {
-        const pos = primaryMarker.getLatLng();
-        onPinMovedRef.current?.(
-          Number(pos.lat.toFixed(6)),
-          Number(pos.lng.toFixed(6))
-        );
-      });
-    }
-
     map.on('click', (ev: L.LeafletMouseEvent) => {
-      if (!draggablePin) return;
+      if (!draggablePinRef.current) return;
       onPinMovedRef.current?.(
         Number(ev.latlng.lat.toFixed(6)),
         Number(ev.latlng.lng.toFixed(6))
@@ -129,13 +182,45 @@ export const LeafletFallbackMap: React.FC<LeafletFallbackMapProps> = ({
     existingLayerRef.current = existingLayer;
     discoveredLayerRef.current = discoveredLayer;
 
+    // Ensure Leaflet recalculates container dimensions cleanly inside modals, lazy Suspense boundaries, & responsive layouts
+    const rafId = window.requestAnimationFrame(() => map.invalidateSize({ animate: false }));
+    const t1 = window.setTimeout(() => map.invalidateSize({ animate: false }), 150);
+    const t2 = window.setTimeout(() => map.invalidateSize({ animate: false }), 450);
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => {
+        map.invalidateSize({ animate: false });
+      });
+      observer.observe(el);
+    }
+
     return () => {
+      window.cancelAnimationFrame(rafId);
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+      observer?.disconnect();
       map.remove();
       mapRef.current = null;
+      tileLayerRef.current = null;
       pinMarkerRef.current = null;
       existingLayerRef.current = null;
       discoveredLayerRef.current = null;
     };
+  }, []);
+
+  // Update primary pin icon & draggability in-place without recreating the map
+  useEffect(() => {
+    const marker = pinMarkerRef.current;
+    if (!marker) return;
+    marker.setIcon(buildPrimaryPinIcon(mode, lang));
+    if (marker.dragging) {
+      if (draggablePin) {
+        marker.dragging.enable();
+      } else {
+        marker.dragging.disable();
+      }
+    }
   }, [mode, lang, draggablePin]);
 
   useEffect(() => {
@@ -145,6 +230,7 @@ export const LeafletFallbackMap: React.FC<LeafletFallbackMapProps> = ({
     marker.setLatLng([pin.lat, pin.lng]);
     if (cameraTrigger > 0 && cameraTrigger !== lastTriggerRef.current) {
       lastTriggerRef.current = cameraTrigger;
+      map.invalidateSize({ animate: false });
       map.setView([pin.lat, pin.lng], Math.max(map.getZoom(), 16), {
         animate: true,
       });
@@ -218,10 +304,19 @@ export const LeafletFallbackMap: React.FC<LeafletFallbackMapProps> = ({
   }, [discoveredShops, selectedDiscoveredShopId]);
 
   return (
-    <div
-      ref={containerRef}
-      className={`w-full ${heightClassName} z-0`}
-      aria-label="Interactive neighborhood map"
-    />
+    <div className={`relative w-full ${heightClassName}`}>
+      <div
+        ref={containerRef}
+        className="h-full w-full z-0"
+        aria-label="Interactive neighborhood map"
+      />
+      {tilesUnavailable && (
+        <div className="pointer-events-none absolute inset-x-2 bottom-2 z-[450] rounded-lg border border-amber-200 bg-amber-50/95 px-2.5 py-1.5 text-[11px] font-medium text-amber-900 shadow-xs">
+          {lang === 'kn'
+            ? 'ನಕ್ಷೆಯ ಚಿತ್ರಗಳು ಲೋಡ್ ಆಗಲು ವಿಳಂಬವಾಗುತ್ತಿದೆ — ನೀವು ಇನ್ನೂ ಪಿನ್ ಅನ್ನು ಇರಿಸಬಹುದು ಅಥವಾ ವಿಳಾಸವನ್ನು ಕೈಯಾರೆ ನಮೂದಿಸಬಹುದು.'
+            : 'Map background tiles are temporarily slow to load — you can still click/drag the pin or type your address manually.'}
+        </div>
+      )}
+    </div>
   );
 };

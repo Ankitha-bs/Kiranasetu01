@@ -43,6 +43,7 @@ import {
   bindOwnerShopIdOnce,
   createUserAccountDoc,
   fetchAvailableRegistrationShops,
+  fetchLiveRegisteredShopsDirectory,
   fetchRegisteredShopsDirectory,
   getCustomerProfileDoc,
   getOwnerShopByUidOnce,
@@ -151,17 +152,33 @@ export const LoginPage: React.FC<LoginPageProps> = ({
     let active = true;
     setLoadingShops(true);
     Promise.all([
+      fetchLiveRegisteredShopsDirectory().catch(() => []),
       fetchRegisteredShopsDirectory().catch(() => []),
       fetchAvailableRegistrationShops().catch(() => []),
     ])
-      .then(([directory, unclaimed]) => {
+      .then(([liveDir, serverDir, unclaimed]) => {
         if (!active) return;
-        setRegisteredShopsDir(directory);
-        setAvailableShops(unclaimed);
+        const merged = new Map<string, RegisteredShopDirectoryEntry>();
+        for (const entry of serverDir) {
+          merged.set(entry.shopId, entry);
+        }
+        // Live Firestore JS SDK directory takes precedence (includes all custom registered shops)
+        for (const entry of liveDir) {
+          merged.set(entry.shopId, entry);
+        }
+        const mergedList = Array.from(merged.values());
+        setRegisteredShopsDir(mergedList);
+
+        // Filter unclaimed preset slots against live claimed status too
+        const liveUnclaimed = unclaimed.filter((slot) => {
+          const liveEntry = merged.get(slot.shopId);
+          return !liveEntry || !liveEntry.claimed;
+        });
+        setAvailableShops(liveUnclaimed);
         setSelectedShopId((prev) =>
-          prev && unclaimed.some((s) => s.shopId === prev)
+          prev && liveUnclaimed.some((s) => s.shopId === prev)
             ? prev
-            : (unclaimed[0]?.shopId ?? '')
+            : (liveUnclaimed[0]?.shopId ?? '')
         );
       })
       .finally(() => {

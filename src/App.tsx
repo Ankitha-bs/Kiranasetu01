@@ -252,7 +252,16 @@ export default function App() {
       return;
     }
     let active = true;
-    fetch('/api/config/public', { headers: { Accept: 'application/json' } })
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => {
+      controller.abort();
+      if (active) setMapsConfigLoaded(true);
+    }, 3000);
+
+    fetch('/api/config/public', {
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    })
       .then((res) => (res.ok ? res.json() : null))
       .then((data: { googleMapsApiKey?: unknown } | null) => {
         if (!active) return;
@@ -266,10 +275,13 @@ export default function App() {
       })
       .catch(() => undefined)
       .finally(() => {
+        window.clearTimeout(timeoutId);
         if (active) setMapsConfigLoaded(true);
       });
     return () => {
       active = false;
+      window.clearTimeout(timeoutId);
+      controller.abort();
     };
   }, []);
   const [isProfileOpen, setIsProfileOpen] = useState(false);
@@ -2043,8 +2055,8 @@ export default function App() {
     <>
       {gmpQuotaBanner}
 
-      {/* ── 0. INITIAL AUTH SESSION CHECK ── */}
-      {authInitializing ? (
+      {/* ── 0. INITIAL AUTH SESSION & MAP CONFIG CHECK ── */}
+      {authInitializing || !mapsConfigLoaded ? (
         <div className="min-h-screen bg-[#FCFBF7] flex flex-col items-center justify-center p-6 text-center">
           <div className="w-12 h-12 rounded-2xl bg-[#EAF5EE] border border-[#236B48]/20 flex items-center justify-center mb-3">
             <Store className="w-6 h-6 text-[#236B48]" />

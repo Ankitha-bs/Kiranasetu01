@@ -148,6 +148,12 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
     return Array.from(map.values());
   }, [catalog, allShopsInventory, registeredStores]);
 
+  // Keep latest catalog & unit config in refs so voice & initialTranscript callbacks never read stale closures
+  const crossShopCatalogRef = useRef<Product[]>(crossShopCatalog);
+  crossShopCatalogRef.current = crossShopCatalog;
+  const getUnitConfigRef = useRef<UnitConfigResolver>(getUnitConfig);
+  getUnitConfigRef.current = getUnitConfig;
+
   // Sync default speech lang when UI language toggles
   useEffect(() => {
     setSpeechLang((prev) =>
@@ -168,8 +174,8 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
     if (entries.length === 0) return;
     const newlyParsed = buildReviewedItemsFromLines(
       entries,
-      crossShopCatalog,
-      getUnitConfig
+      crossShopCatalogRef.current,
+      getUnitConfigRef.current
     );
     setReviewedItems((prev) => {
       const next = [...prev];
@@ -305,7 +311,7 @@ export const ChithaModal: React.FC<ChithaModalProps> = ({
     ocrAbortRef.current?.abort();
     const controller = new AbortController();
     ocrAbortRef.current = controller;
-    const timeoutId = window.setTimeout(() => controller.abort(), 28000);
+    const timeoutId = window.setTimeout(() => controller.abort(), 45000);
 
     setImagePreviewUrl(dataUrl);
     setImageMimeType(mimeType);

@@ -811,18 +811,21 @@ export async function createUserAccountDoc(params: {
       updatedAt: serverTimestamp(),
     });
 
-    await upsertCustomerProfileDoc({
-      customerId: params.uid,
-      email: cleanEmail,
-      name: cleanName,
-      mobile: cleanPhone,
-      whatsappNumber: cleanPhone,
-      whatsappConsent: false,
-      address: cleanAddress,
-      activeAddressId: defaultAddrId,
-      lat: safeLat,
-      lng: safeLng,
-    });
+    await upsertCustomerProfileDoc(
+      {
+        customerId: params.uid,
+        email: cleanEmail,
+        name: cleanName,
+        mobile: cleanPhone,
+        whatsappNumber: cleanPhone,
+        whatsappConsent: false,
+        address: cleanAddress,
+        activeAddressId: defaultAddrId,
+        lat: safeLat,
+        lng: safeLng,
+      },
+      { throwOnError: true }
+    );
   }
 
   return {
@@ -934,7 +937,8 @@ export async function updateUserAccountProfile(
  * Private Customer Profile persisted in Firestore under /customers/{uid}.
  */
 export async function upsertCustomerProfileDoc(
-  profile: CustomerProfile
+  profile: CustomerProfile,
+  options?: { throwOnError?: boolean }
 ): Promise<void> {
   const user = auth.currentUser;
   if (!user) return;
@@ -972,6 +976,9 @@ export async function upsertCustomerProfileDoc(
     await setDoc(ref, payload);
   } catch (err) {
     console.error('Error syncing customer profile to Firestore:', err);
+    if (options?.throwOnError) {
+      handleFirestoreError(err, OperationType.WRITE, `customers/${user.uid}`);
+    }
   }
 }
 
@@ -1429,6 +1436,86 @@ export async function fetchRegisteredShopsDirectory(): Promise<
     shops?: RegisteredShopDirectoryEntry[];
   };
   return Array.isArray(data.shops) ? data.shops : [];
+}
+
+/**
+ * Reads all live registered KiranaSetu shops directly from Firestore via the client SDK
+ * and merges them with preset courtyard shops so custom registered shops always appear
+ * on registration maps and in duplicate checks even if unauthenticated server REST is blocked.
+ */
+export async function fetchLiveRegisteredShopsDirectory(): Promise<
+  RegisteredShopDirectoryEntry[]
+> {
+  const byId = new Map<string, RegisteredShopDirectoryEntry>();
+  for (const s of STORES) {
+    byId.set(s.id, {
+      shopId: s.id,
+      nameEn: s.nameEn,
+      nameKn: s.nameKn,
+      areaEn: s.areaEn,
+      address: s.addressEn,
+      lat: s.lat,
+      lng: s.lng,
+      claimed: false,
+      isCustomShop: false,
+    });
+  }
+
+  try {
+    const snap = await withFirestoreTimeout(
+      getDocs(query(collection(db, 'shops'), limit(100))),
+      6000,
+      null
+    );
+    if (snap) {
+      snap.forEach((docSnap) => {
+        const sid = docSnap.id;
+        if (!isValidShopIdSlug(sid)) return;
+        const d = docSnap.data() as Record<string, unknown>;
+        const preset = STORE_MAP[sid];
+        const lat =
+          typeof d.lat === 'number' && Number.isFinite(d.lat)
+            ? d.lat
+            : (preset?.lat ?? NaN);
+        const lng =
+          typeof d.lng === 'number' && Number.isFinite(d.lng)
+            ? d.lng
+            : (preset?.lng ?? NaN);
+        if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+
+        const ownerUid =
+          typeof d.ownerUid === 'string' ? d.ownerUid.trim() : '';
+        const nameEn =
+          typeof d.nameEn === 'string' && d.nameEn.trim()
+            ? d.nameEn.trim()
+            : (preset?.nameEn ?? sid);
+        const areaEn =
+          typeof d.areaEn === 'string' && d.areaEn.trim()
+            ? d.areaEn.trim()
+            : (preset?.areaEn ?? 'Neighborhood');
+        const address =
+          typeof d.address === 'string' && d.address.trim()
+            ? d.address.trim()
+            : (preset?.addressEn ?? `${areaEn}, Shivamogga`);
+
+        byId.set(sid, {
+          shopId: sid,
+          nameEn,
+          nameKn: preset?.nameKn,
+          areaEn,
+          address,
+          lat,
+          lng,
+          claimed: Boolean(ownerUid),
+          isCustomShop: Boolean(d.isCustomShop) || !preset,
+        });
+      });
+    }
+  } catch (err) {
+    console.warn('Could not load live Firestore shops directory:', err);
+  }
+
+  return Array.from(byId.values());
 }
 
 export async function validateCustomerAddressServer(
